@@ -1,0 +1,26 @@
+[package]
+# scripts/create-app.sh in the homelab repo renames this to the new app's name,
+# and the service name in Tempo, Pyroscope and the dashboard is read from it.
+name = "warmups"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Logging, traces, metrics, profiling and serving, in the shape the homelab
+# dashboards and alerts read.
+homelab = { git = "https://github.com/jchevertonwynne/homelab-rs", tag = "v0.5.0" }
+axum = { version = "0.8", default-features = false, features = ["http1", "matched-path", "tokio"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tracing = "0.1"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+
+[profile.release]
+# The symbol table stays: the heap profile names functions from it, and a
+# stripped binary's flame graph is a wall of addresses.
+strip = "debuginfo"

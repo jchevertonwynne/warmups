@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#14161a">
+  <title>Warm-up timer</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Warm-up timer</h1>
+    <div class="clock" id="clock" aria-label="Current time">--:--:--</div>
+  </header>
+
+  <main>
+    <section class="now" id="now" aria-live="polite">
+      <div class="now-label" id="now-label">Next up</div>
+      <div class="now-what" id="now-what">&nbsp;</div>
+      <div class="now-countdown" id="now-countdown">&nbsp;</div>
+      <div class="now-sub" id="now-sub">&nbsp;</div>
+    </section>
+
+    <section class="card">
+      <h2>Schedule</h2>
+      <ol class="schedule" id="schedule"></ol>
+      <p class="summary" id="summary"></p>
+    </section>
+
+    <section class="card">
+      <h2>First attempt</h2>
+      <div class="row">
+        <label class="field">
+          <span>On the platform at</span>
+          <input type="time" id="eta" required>
+        </label>
+        <label class="field">
+          <span>Minutes between warm-ups</span>
+          <input type="number" id="gap" min="0.5" step="0.5" inputmode="decimal">
+        </label>
+      </div>
+      <div class="shift">
+        <span>Flight running late or early? Shift the ETA:</span>
+        <div class="shift-buttons">
+          <button type="button" data-shift="-5">−5</button>
+          <button type="button" data-shift="-1">−1</button>
+          <button type="button" data-shift="1">+1</button>
+          <button type="button" data-shift="5">+5</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Warm-ups</h2>
+      <p class="hint">In order. Each one's gap is the time from starting it to starting the next thing; leave it blank to use the default.</p>
+      <ul class="items" id="items"></ul>
+      <div class="add">
+        <button type="button" id="add-weight">+ Weight</button>
+        <button type="button" id="add-other">+ Other (bands, mobility…)</button>
+      </div>
+      <div class="row options">
+        <label class="field inline">
+          <span>Units</span>
+          <select id="unit">
+            <option value="kg">kg</option>
+            <option value="lb">lb</option>
+          </select>
+        </label>
+        <button type="button" id="wake" aria-pressed="false">Keep screen on</button>
+        <button type="button" id="reset" class="danger">Reset to example</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>Saved on this device only. Times are this phone's clock.</footer>
+
+  <template id="item-template">
+    <li class="item">
+      <div class="item-main">
+        <select class="kind" aria-label="Type">
+          <option value="weight">Weight</option>
+          <option value="other">Other</option>
+        </select>
+        <span class="weight-fields">
+          <input class="kg" type="number" min="0" step="0.5" inputmode="decimal" placeholder="Weight" aria-label="Weight">
+          <span class="unit-label">kg</span>
+          <span class="times">×</span>
+          <input class="reps" type="number" min="1" step="1" inputmode="numeric" placeholder="Reps" aria-label="Reps">
+        </span>
+        <input class="text" type="text" placeholder="e.g. Bands, hip openers" aria-label="Description">
+      </div>
+      <div class="item-side">
+        <label class="gap-override">
+          <input class="item-gap" type="number" min="0.5" step="0.5" inputmode="decimal" aria-label="Minutes until the next thing">
+          <span>min</span>
+        </label>
+        <button type="button" class="up" aria-label="Move up">↑</button>
+        <button type="button" class="down" aria-label="Move down">↓</button>
+        <button type="button" class="remove" aria-label="Remove">✕</button>
+      </div>
+    </li>
+  </template>
+</body>
+</html>
