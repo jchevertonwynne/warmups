@@ -7,6 +7,7 @@
 //! There is no disk, so the cluster still treats the app as stateless.
 
 mod plans;
+mod push;
 
 use std::net::SocketAddr;
 
@@ -44,7 +45,10 @@ async fn main() -> anyhow::Result<()> {
     // up, if it does — is a JSON line in Loki.
     let tracing = homelab::init(SERVICE, &args.otel_endpoint)?;
     homelab::profiling::spawn(args.pprof_addr);
-    let served = homelab::serve::run(args.addr, app(plans::Store::default())).await;
+    let store = plans::Store::default();
+    let push = push::Push::new(store.clone());
+    push.clone().spawn();
+    let served = homelab::serve::run(args.addr, app(store, push)).await;
     // Once the server has drained, so the last batch of spans is delivered.
     tracing.shutdown().await;
     served
@@ -53,7 +57,11 @@ async fn main() -> anyhow::Result<()> {
 /// Every route goes in before `instrument`, which only wraps the routes that
 /// exist when it runs: one added after it is served, but never counted or
 /// traced.
-fn app(store: plans::Store) -> Router {
+fn app(store: plans::Store, push: push::Push) -> Router {
+    let notifications = Router::new()
+        .route("/api/push/key", get(push::key))
+        .route("/api/push", put(push::subscribe).delete(push::unsubscribe))
+        .with_state(push);
     let api = Router::new()
         .route("/api/lifters", get(plans::list))
         .route(
@@ -63,13 +71,14 @@ fn app(store: plans::Store) -> Router {
                 .delete(plans::delete_lifter),
         )
         .route("/api/lifters/{name}/{lift}", put(plans::put_plan))
+        .with_state(store.clone())
+        .merge(notifications)
         .layer(DefaultBodyLimit::max(plans::MAX_BODY_BYTES))
         .layer(axum::middleware::map_response(no_store))
         .layer(axum::middleware::map_response_with_state(
             store.clone(),
             with_boot,
-        ))
-        .with_state(store);
+        ));
     homelab::http::instrument(
         Router::new()
             .merge(api)
@@ -77,6 +86,9 @@ fn app(store: plans::Store) -> Router {
             .route("/", get(index))
             .route("/app.js", get(script))
             .route("/style.css", get(stylesheet))
+            .route("/sw.js", get(service_worker))
+            .route("/manifest.webmanifest", get(manifest))
+            .route("/icon.svg", get(icon))
             .route("/metrics", get(homelab::metrics::handler)),
     )
 }
@@ -118,7 +130,8 @@ async fn with_boot(
 /// something user-typed ever reached the DOM as markup. The page fetches only
 /// its own API, hence connect-src 'self'.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-                   img-src 'self'; connect-src 'self'; base-uri 'none'; \
+                   img-src 'self'; connect-src 'self'; worker-src 'self'; \
+                   manifest-src 'self'; base-uri 'none'; \
                    form-action 'none'; frame-ancestors 'none'";
 
 /// no-cache rather than no-store: the browser keeps a copy but revalidates,
@@ -150,6 +163,28 @@ async fn script() -> impl IntoResponse {
     )
 }
 
+/// The service worker that shows notifications while the page is closed or
+/// the phone is locked. Served from the root so its scope is the whole site.
+async fn service_worker() -> impl IntoResponse {
+    asset(
+        "text/javascript; charset=utf-8",
+        include_str!("../static/sw.js"),
+    )
+}
+
+/// What makes the page installable, which is what iOS requires before it will
+/// show a web page's notifications at all.
+async fn manifest() -> impl IntoResponse {
+    asset(
+        "application/manifest+json",
+        include_str!("../static/manifest.webmanifest"),
+    )
+}
+
+async fn icon() -> impl IntoResponse {
+    asset("image/svg+xml", include_str!("../static/icon.svg"))
+}
+
 async fn stylesheet() -> impl IntoResponse {
     asset(
         "text/css; charset=utf-8",
@@ -166,9 +201,16 @@ mod tests {
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
+    fn test_app(store: plans::Store) -> Router {
+        app(store.clone(), push::Push::new(store))
+    }
+
     async fn get(path: &str) -> (StatusCode, String) {
         let req = Request::builder().uri(path).body(Body::empty()).unwrap();
-        let res = app(plans::Store::default()).oneshot(req).await.unwrap();
+        let res = test_app(plans::Store::default())
+            .oneshot(req)
+            .await
+            .unwrap();
         let status = res.status();
         let body = res.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8(body.to_vec()).unwrap())
@@ -228,7 +270,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_saved_plan_comes_back_for_any_spelling_of_the_name() {
-        let app = app(plans::Store::default());
+        let app = test_app(plans::Store::default());
         let (status, saved) = call(&app, "PUT", "/api/lifters/Sam/squat", Some(PLAN)).await;
         assert_eq!(status, StatusCode::OK);
         let rev = saved["rev"].as_u64().unwrap();
@@ -254,7 +296,7 @@ mod tests {
 
     #[tokio::test]
     async fn lifters_are_created_and_deleted() {
-        let app = app(plans::Store::default());
+        let app = test_app(plans::Store::default());
         assert_eq!(
             call(&app, "GET", "/api/lifters/Alex", None).await.0,
             StatusCode::NOT_FOUND
@@ -280,7 +322,7 @@ mod tests {
     // Public, with no login: everything a stranger can make it hold is capped.
     #[tokio::test]
     async fn refuses_what_it_should_not_hold() {
-        let app = app(plans::Store::default());
+        let app = test_app(plans::Store::default());
         let put = |path: &'static str, body: String| {
             let app = app.clone();
             async move { call(&app, "PUT", path, Some(&body)).await.0 }
@@ -307,6 +349,31 @@ mod tests {
                 "{bad}"
             );
         }
+        for bad in [
+            plan(&|v| v["attempts"] = serde_json::json!([{"weight": 150}, {}, {}, {}])),
+            plan(&|v| v["attempts"] = serde_json::json!([{"weight": 150, "low": 140}])),
+            plan(&|v| v["attempts"] = serde_json::json!([{"low": 160, "high": 150}])),
+            plan(&|v| {
+                v["attempts"] = serde_json::json!([{"weight": 170, "low": 150, "high": 160}])
+            }),
+        ] {
+            assert_eq!(
+                put("/api/lifters/Sam/squat", bad.clone()).await,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{bad}"
+            );
+        }
+        let ok = plan(&|v| {
+            v["attempts"] = serde_json::json!([
+                {"weight": 150},
+                {"weight": 157.5, "low": 155, "high": 160},
+                {}
+            ])
+        });
+        assert_eq!(put("/api/lifters/Sam/squat", ok).await, StatusCode::OK);
+        // Out of the way of the cap on lifters, tested below.
+        call(&app, "DELETE", "/api/lifters/Sam", None).await;
+
         // Not a field the plan has: rejected rather than stored.
         let extra = plan(&|v| v["notes"] = "x".into());
         assert!(put("/api/lifters/Sam/squat", extra).await.is_client_error());
@@ -343,7 +410,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let store = plans::Store::default();
-        let res = app(store.clone()).oneshot(req).await.unwrap();
+        let res = test_app(store.clone()).oneshot(req).await.unwrap();
         assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
         // What lets a page tell a deleted lifter from a restart.
         assert_eq!(res.headers()["x-warmups-boot"], store.boot());

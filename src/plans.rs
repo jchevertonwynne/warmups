@@ -39,7 +39,15 @@ pub enum Lift {
 }
 
 impl Lift {
-    fn parse(s: &str) -> Option<Lift> {
+    pub fn name(self) -> &'static str {
+        match self {
+            Lift::Squat => "squat",
+            Lift::Bench => "bench",
+            Lift::Deadlift => "deadlift",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Lift> {
         match s {
             "squat" => Some(Lift::Squat),
             "bench" => Some(Lift::Bench),
@@ -58,6 +66,49 @@ pub struct Plan {
     pub gap: f64,
     pub unit: Unit,
     pub items: Vec<Item>,
+    /// Opener, second and third, as planned. Optional: a plan saved before
+    /// attempts existed has none, and any of the three may be left blank.
+    #[serde(default)]
+    pub attempts: Vec<Attempt>,
+}
+
+pub const MAX_ATTEMPTS: usize = 3;
+
+/// One planned attempt: an exact weight, or a range with the weight the
+/// lifter means to take unless the day says otherwise.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attempt {
+    /// The weight, or for a range its default.
+    #[serde(default)]
+    pub weight: Option<f64>,
+    #[serde(default)]
+    pub low: Option<f64>,
+    #[serde(default)]
+    pub high: Option<f64>,
+}
+
+impl Attempt {
+    fn validate(&self) -> Result<(), &'static str> {
+        let ok = |w: f64| w.is_finite() && (0.0..=2000.0).contains(&w);
+        for w in [self.weight, self.low, self.high].into_iter().flatten() {
+            if !ok(w) {
+                return Err("attempt weight out of range");
+            }
+        }
+        if self.low.is_some() != self.high.is_some() {
+            return Err("an attempt range needs both ends");
+        }
+        if let (Some(lo), Some(hi)) = (self.low, self.high) {
+            if lo > hi {
+                return Err("attempt range is upside down");
+            }
+            if self.weight.is_some_and(|w| w < lo || w > hi) {
+                return Err("attempt default must be inside its range");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,6 +150,12 @@ impl Plan {
         let minutes = |g: f64| g.is_finite() && g > 0.0 && g <= 180.0;
         if !minutes(self.gap) {
             return Err("gap must be between 0 and 180 minutes");
+        }
+        if self.attempts.len() > MAX_ATTEMPTS {
+            return Err("at most three attempts");
+        }
+        for a in &self.attempts {
+            a.validate()?;
         }
         if self.items.len() > MAX_ITEMS {
             return Err("too many items");
@@ -172,7 +229,8 @@ struct Inner {
     rev: u64,
 }
 
-fn clean_name(raw: &str) -> Option<(String, String)> {
+/// (folded key, display name), or None for a name the store refuses.
+pub fn clean_name(raw: &str) -> Option<(String, String)> {
     let name = raw.trim();
     let len = name.chars().count();
     if len == 0 || len > MAX_NAME_CHARS || name.chars().any(char::is_control) {
@@ -184,6 +242,16 @@ fn clean_name(raw: &str) -> Option<(String, String)> {
 impl Store {
     pub fn boot(&self) -> &str {
         &self.boot
+    }
+
+    /// A lifter's display name and their plan for one lift, if both exist.
+    /// What the notification scheduler reads, so a plan edited on any device
+    /// moves the notifications with it.
+    pub fn plan(&self, key: &str, lift: Lift) -> Option<(String, Plan)> {
+        let inner = self.lock();
+        let lifter = inner.lifters.get(key)?;
+        let saved = lifter.plans.get(&lift)?;
+        Some((lifter.name.clone(), saved.plan.clone()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {

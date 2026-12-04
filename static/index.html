@@ -6,6 +6,9 @@
   <meta name="theme-color" content="#14161a">
   <title>Warm-up timer</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <meta name="apple-mobile-web-app-capable" content="yes">
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -31,6 +34,11 @@
         <button type="button" data-lift="bench" aria-pressed="false">Bench</button>
         <button type="button" data-lift="deadlift" aria-pressed="false">Deadlift</button>
       </div>
+      <label class="check notify" id="notify-field" hidden>
+        <input type="checkbox" id="notify">
+        <span id="notify-label">Notify this phone when each warm-up is due</span>
+      </label>
+      <p class="hint notify-hint" id="notify-hint" hidden></p>
       <p class="sync" id="sync" aria-live="polite"></p>
     </section>
 
@@ -53,8 +61,33 @@
       <p class="summary" id="summary"></p>
     </section>
 
+    <details class="card plates" id="plates">
+      <summary><h2>Plate calculator</h2></summary>
+      <div class="row plate-options">
+        <label class="field inline" id="bar-field">
+          <span>Bar</span>
+          <select id="bar">
+            <option value="20">Power bar · 20 kg</option>
+            <option value="25">Squat bar · 25 kg</option>
+          </select>
+        </label>
+        <span class="bar-fixed" id="bar-fixed">Power bar · 20 kg</span>
+        <label class="check">
+          <input type="checkbox" id="collars">
+          <span>2.5 kg collars</span>
+        </label>
+      </div>
+      <p class="hint" id="plates-lb" hidden>Plates are in kg — switch the plan's units to kg to use this.</p>
+      <ul class="plate-list" id="plate-list"></ul>
+      <label class="field plate-any">
+        <span>Any other weight</span>
+        <input type="number" id="plate-target" min="0" step="0.5" inputmode="decimal" placeholder="e.g. 142.5">
+      </label>
+      <p class="plate-result" id="plate-result"></p>
+    </details>
+
     <section class="card">
-      <h2>First attempt</h2>
+      <h2>Platform</h2>
       <div class="row">
         <label class="field">
           <span>On the platform at</span>
@@ -77,6 +110,12 @@
     </section>
 
     <section class="card">
+      <h2>Attempts</h2>
+      <p class="hint">An exact weight, or a range with the weight you'll take by default.</p>
+      <ul class="attempts" id="attempts"></ul>
+    </section>
+
+    <section class="card">
       <h2>Warm-ups</h2>
       <p class="hint">In order. Each one's gap is the time from starting it to starting the next thing; leave it blank to use the default.</p>
       <ul class="items" id="items"></ul>
@@ -93,13 +132,40 @@
           </select>
         </label>
         <button type="button" id="wake" aria-pressed="false">Keep screen on</button>
-        <button type="button" id="reset" class="danger">Reset to example</button>
+        <button type="button" id="reset" class="danger">Clear warm-ups</button>
       </div>
     </section>
     </div>
   </main>
 
   <footer>Times are this phone's clock.</footer>
+
+  <template id="attempt-template">
+    <li class="attempt">
+      <div class="attempt-head">
+        <span class="attempt-name">Opener</span>
+        <select class="attempt-mode" aria-label="Exact weight or range">
+          <option value="exact">Exact</option>
+          <option value="range">Range</option>
+        </select>
+      </div>
+      <div class="attempt-fields exact-fields">
+        <input class="a-weight" type="number" min="0" step="0.5" inputmode="decimal" placeholder="Weight" aria-label="Weight">
+        <span class="unit-label">kg</span>
+      </div>
+      <div class="attempt-fields range-fields">
+        <input class="a-low" type="number" min="0" step="0.5" inputmode="decimal" placeholder="Low" aria-label="Low end of range">
+        <span class="times">–</span>
+        <input class="a-high" type="number" min="0" step="0.5" inputmode="decimal" placeholder="High" aria-label="High end of range">
+        <span class="unit-label">kg</span>
+        <label class="default">
+          <span>default</span>
+          <input class="a-weight" type="number" min="0" step="0.5" inputmode="decimal" placeholder="—" aria-label="Default weight">
+        </label>
+      </div>
+      <p class="attempt-error" aria-live="polite"></p>
+    </li>
+  </template>
 
   <template id="item-template">
     <li class="item">

@@ -162,9 +162,52 @@ footer { color: var(--muted); font-size: .8rem; text-align: center; padding: 1.5
 .tabs { display: flex; gap: .4rem; margin-top: .9rem; }
 .tabs button { flex: 1; font-weight: 600; }
 .tabs button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.notify { margin-top: .9rem; }
+.notify-hint { margin: .4rem 0 0; }
 .sync { margin: .6rem 0 0; font-size: .85rem; color: var(--muted); min-height: 1.2em; }
 .sync.error { color: var(--danger); }
 .empty p { margin: 0 0 .5rem; }
 .empty p:last-child { margin: 0; }
+
+/* --------------------------------------------------------------- attempts */
+
+.attempts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .5rem; }
+.attempt { padding: .5rem; border: 1px solid var(--line); border-radius: 10px; }
+.attempt-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .4rem; }
+.attempt-name { font-weight: 700; }
+.attempt-fields { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.attempt-fields input { width: 5.5rem; }
+.attempt .default { display: flex; align-items: center; gap: .35rem; color: var(--muted); margin-left: auto; }
+.attempt[data-mode="exact"] .range-fields { display: none; }
+.attempt[data-mode="range"] .exact-fields { display: none; }
+.attempt-error { margin: .3rem 0 0; color: var(--danger); font-size: .85rem; }
+.attempt-error:empty { display: none; }
+
+/* --------------------------------------------------------- plate calculator */
+
+.plates > summary { cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between; }
+.plates > summary::-webkit-details-marker { display: none; }
+.plates > summary::after { content: "▾"; color: var(--muted); font-size: 1.1rem; transition: transform .15s; }
+.plates[open] > summary::after { transform: rotate(180deg); }
+.plates > summary h2 { margin: 0; }
+.plates[open] > summary { margin-bottom: .75rem; }
+.plate-options { align-items: center; }
+.bar-fixed { color: var(--muted); }
+.check { display: flex; align-items: center; gap: .4rem; cursor: pointer; }
+.check input { width: 1.25rem; height: 1.25rem; min-height: 0; accent-color: var(--accent); }
+.plate-list { list-style: none; margin: .75rem 0 0; padding: 0; }
+.plate-list li {
+  display: grid;
+  grid-template-columns: 5.5rem 1fr;
+  gap: .75rem;
+  padding: .5rem .25rem;
+  border-bottom: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.plate-list .total { font-weight: 700; }
+.plate-list .side, .plate-result { color: var(--text); }
+.plate-list .note, .plate-result .note { color: var(--muted); font-size: .85rem; }
+.plate-any { margin-top: .9rem; }
+.plate-result { margin: .5rem 0 0; min-height: 1.4em; }
 
 [hidden] { display: none !important; }

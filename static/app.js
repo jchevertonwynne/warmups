@@ -22,37 +22,59 @@ const CACHE_KEY = "warmups.plans.v2"; // { "<lifter key>": { name, plans: { lift
 const CURRENT_KEY = "warmups.current.v2"; // { name, lift }
 const LEGACY_KEY = "warmups.v1"; // the single list from before lifters existed
 
-// ---------------------------------------------------------------- examples
+// ------------------------------------------------------------- new plans
 
-const EXAMPLES = {
-  squat: [
-    ["other", "Bands and mobility", 10],
-    [20, 10], [60, 5], [100, 3], [130, 2], [150, 1], [165, 1],
-  ],
-  bench: [
-    ["other", "Bands, shoulders", 10],
-    [20, 10], [40, 5], [60, 3], [75, 2], [85, 1], [92.5, 1],
-  ],
-  deadlift: [
-    ["other", "Hip openers", 10],
-    [60, 5], [100, 3], [140, 2], [170, 1], [190, 1],
-  ],
-};
+// Minutes between warm-ups when neither the plan nor the item says otherwise.
+const DEFAULT_GAP = 10;
 
-function example(lift, unit = "kg") {
-  return {
-    eta: roundedEta(),
-    gap: "5",
-    unit,
-    items: EXAMPLES[lift].map((e) =>
-      e[0] === "other"
-        ? withId({ kind: "other", text: e[1], gap: String(e[2]) })
-        : withId({ kind: "weight", weight: String(e[0]), reps: String(e[1]) }),
-    ),
-  };
+// A new plan has a platform time and a gap but no warm-ups: anything filled in
+// for the lifter would only be something to edit or delete first.
+function blankPlan(unit = "kg") {
+  return { eta: roundedEta(), gap: String(DEFAULT_GAP), unit, items: [], attempts: blankAttempts() };
 }
 
-// An hour from now, on a five-minute boundary, so the example is plausible.
+// --------------------------------------------------------------- attempts
+//
+// Opener, second and third. Each is an exact weight, or a range (low-high)
+// with the weight the lifter means to take by default; in a range, `weight`
+// is that default.
+
+const ATTEMPT_NAMES = ["Opener", "Second", "Third"];
+
+function blankAttempts() {
+  return ATTEMPT_NAMES.map(() => ({ mode: "exact", weight: "", low: "", high: "" }));
+}
+
+const kgs = (n) => `${+n.toFixed(2)}`;
+
+// "150 kg", "157.5 kg (155–160)", or "" when nothing is entered.
+function attemptLabel(a, unit) {
+  const w = num(a.weight);
+  const lo = num(a.low);
+  const hi = num(a.high);
+  const range = a.mode === "range" && lo !== null && hi !== null;
+  if (w === null) return range ? `${kgs(lo)}–${kgs(hi)} ${unit}` : "";
+  return range ? `${kgs(w)} ${unit} (${kgs(lo)}–${kgs(hi)})` : `${kgs(w)} ${unit}`;
+}
+
+// What is safe to send: the server refuses a half range, an upside-down one
+// or a default outside it, so those are sent as far as they are valid and the
+// inputs keep the rest until it is fixed.
+function attemptToWire(a) {
+  const ok = (v) => {
+    const n = num(v);
+    return n !== null && n <= 2000 ? n : null;
+  };
+  const weight = ok(a.weight);
+  const lo = ok(a.low);
+  const hi = ok(a.high);
+  if (a.mode === "range" && lo !== null && hi !== null && lo <= hi) {
+    return { weight: weight !== null && weight >= lo && weight <= hi ? weight : null, low: lo, high: hi };
+  }
+  return { weight, low: null, high: null };
+}
+
+// An hour from now, on a five-minute boundary, as a starting point.
 function roundedEta() {
   const d = new Date(Date.now() + 60 * MINUTE);
   d.setMinutes(Math.ceil(d.getMinutes() / 5) * 5, 0, 0);
@@ -84,6 +106,12 @@ function fromWire(p) {
         gap: str(i.gap),
       }),
     ),
+    attempts: blankAttempts().map((blank, i) => {
+      const a = (p.attempts || [])[i];
+      if (!a) return blank;
+      const range = a.low !== null && a.low !== undefined && a.high !== null && a.high !== undefined;
+      return { mode: range ? "range" : "exact", weight: str(a.weight), low: str(a.low), high: str(a.high) };
+    }),
   };
 }
 
@@ -96,7 +124,7 @@ function toWire(p) {
   };
   return {
     eta: p.eta,
-    gap: minutes(p.gap) ?? 5,
+    gap: minutes(p.gap) ?? DEFAULT_GAP,
     unit: p.unit,
     items: p.items.slice(0, 40).map((i) => {
       const weight = num(i.weight);
@@ -109,6 +137,7 @@ function toWire(p) {
         gap: minutes(i.gap),
       };
     }),
+    attempts: (p.attempts || blankAttempts()).map(attemptToWire),
   };
 }
 
@@ -176,6 +205,7 @@ function takeLegacy() {
     gap: str(old.gap),
     unit: old.unit === "lb" ? "lb" : "kg",
     items: old.items.map((i) => withId({ ...i, weight: str(i.kg), reps: str(i.reps), gap: str(i.gap) })),
+    attempts: blankAttempts(),
   };
 }
 
@@ -227,7 +257,7 @@ function platformTime(eta, now) {
 function schedule(p, now) {
   const platform = platformTime(p.eta, now);
   if (!platform) return null;
-  const fallback = num(p.gap) ?? 5;
+  const fallback = num(p.gap) ?? DEFAULT_GAP;
   const rows = [];
   let next = platform.getTime();
   for (let i = p.items.length - 1; i >= 0; i--) {
@@ -298,6 +328,7 @@ function edited() {
   saveTimer = setTimeout(save, SAVE_DELAY_MS);
   setSync("Saving…");
   renderSchedule();
+  renderPlates();
 }
 
 async function save() {
@@ -400,27 +431,30 @@ async function open(name, lift) {
     plan = fromWire(mine);
     rev = 0;
   } else {
-    // A new plan starts from the example, in whichever unit this lifter uses.
+    // A new plan starts empty, in whichever unit this lifter uses.
     const unit = Object.values(plans)[0]?.plan?.unit || plan?.unit || "kg";
-    plan = example(lift, unit);
+    plan = blankPlan(unit);
     rev = 0;
   }
   setSync(
     online
       ? saved
         ? `Saved · ${current.name} · ${LIFT_NAMES[lift]}`
-        : `${current.name} · ${LIFT_NAMES[lift]} — example; edit it to save.`
+        : `${current.name} · ${LIFT_NAMES[lift]} — new plan; add warm-ups to save.`
       : "Offline — showing this phone's copy.",
     !online,
   );
   renderPlan();
   refreshLifters();
+  if (online) notifyFollow();
 }
 
 // Another device may be editing the same plan. Its changes are taken only
 // when this page has nothing unsaved and nobody is typing into it.
 async function poll() {
   if (!current || saving || saveTimer) return;
+  const notify = readJSON(NOTIFY_KEY, {});
+  if (notify.on && serverBoot && notify.boot && notify.boot !== serverBoot) notifyFollow();
   if (dirty) {
     await save(); // An earlier save failed; try it again.
     return;
@@ -467,6 +501,7 @@ function renderLifters() {
   sel.value = current ? names.find((n) => lifterKey(n) === lifterKey(current.name)) || "" : "";
 
   $("delete-lifter").hidden = !current;
+  renderNotify();
   $("lifts").hidden = !current;
   $("empty").hidden = !!current;
   $("plan").hidden = !current || !plan;
@@ -481,7 +516,72 @@ function renderPlan() {
   $("unit").value = plan.unit;
   renderLifters();
   renderItems();
+  renderAttempts();
   renderSchedule();
+  renderPlates();
+}
+
+function renderAttempts() {
+  const list = $("attempts");
+  const tpl = $("attempt-template");
+  list.replaceChildren();
+  plan.attempts.forEach((a, i) => {
+    const li = tpl.content.firstElementChild.cloneNode(true);
+    li.dataset.index = i;
+    li.dataset.mode = a.mode;
+    li.querySelector(".attempt-name").textContent = ATTEMPT_NAMES[i];
+    li.querySelector(".attempt-mode").value = a.mode;
+    for (const f of ["weight", "low", "high"]) {
+      li.querySelectorAll(`.a-${f}`).forEach((input) => (input.value = a[f]));
+    }
+    li.querySelectorAll(".unit-label").forEach((u) => (u.textContent = plan.unit));
+    list.append(li);
+  });
+  checkAttempts();
+}
+
+// Flags a range that cannot be saved as entered, rather than failing quietly.
+function checkAttempts() {
+  document.querySelectorAll("#attempts .attempt").forEach((li) => {
+    const a = plan.attempts[Number(li.dataset.index)];
+    const lo = num(a.low);
+    const hi = num(a.high);
+    const w = num(a.weight);
+    let msg = "";
+    if (a.mode === "range") {
+      if ((lo === null) !== (hi === null)) msg = "Enter both ends of the range.";
+      else if (lo !== null && lo > hi) msg = "The low end is above the high end.";
+      else if (w !== null && lo !== null && (w < lo || w > hi)) msg = "The default should be inside the range.";
+    }
+    li.querySelector(".attempt-error").textContent = msg;
+  });
+}
+
+function wireAttempts() {
+  const list = $("attempts");
+  list.addEventListener("input", (e) => {
+    const li = e.target.closest(".attempt");
+    if (!li) return;
+    const a = plan.attempts[Number(li.dataset.index)];
+    for (const f of ["weight", "low", "high"]) {
+      if (e.target.classList.contains(`a-${f}`)) {
+        a[f] = e.target.value;
+        // The exact and range rows share the weight; keep the hidden one level.
+        li.querySelectorAll(`.a-${f}`).forEach((i) => i !== e.target && (i.value = e.target.value));
+      }
+    }
+    checkAttempts();
+    edited();
+  });
+  list.addEventListener("change", (e) => {
+    if (!e.target.classList.contains("attempt-mode")) return;
+    const li = e.target.closest(".attempt");
+    const a = plan.attempts[Number(li.dataset.index)];
+    a.mode = e.target.value;
+    li.dataset.mode = a.mode;
+    checkAttempts();
+    edited();
+  });
 }
 
 function renderItems() {
@@ -499,7 +599,7 @@ function renderItems() {
     li.querySelector(".unit-label").textContent = plan.unit;
     const gap = li.querySelector(".item-gap");
     gap.value = item.gap;
-    gap.placeholder = String(num(plan.gap) ?? 5);
+    gap.placeholder = String(num(plan.gap) ?? DEFAULT_GAP);
     li.querySelector(".up").disabled = index === 0;
     li.querySelector(".down").disabled = index === plan.items.length - 1;
     list.append(li);
@@ -522,9 +622,14 @@ function renderSchedule() {
 
   const t = now.getTime();
   const lift = LIFT_NAMES[current.lift];
+  const opener = attemptLabel(plan.attempts[0], plan.unit);
   const entries = [
     ...sched.rows.map((r) => ({ what: label(r.item), start: r.start })),
-    { what: `First ${lift.toLowerCase()} attempt`, start: sched.platform, platform: true },
+    {
+      what: `First ${lift.toLowerCase()} attempt${opener ? ` — ${opener}` : ""}`,
+      start: sched.platform,
+      platform: true,
+    },
   ];
   // The entry in progress is the last one that has started.
   let cur = -1;
@@ -558,10 +663,12 @@ function renderSchedule() {
     : "Add some warm-ups below.";
 
   const who = `${current.name} · ${lift}`;
-  if (cur === -1) {
+  if (!sched.rows.length) {
+    setNow(who, "Add your warm-ups below", countdown(sched.platform - t), `to the platform at ${hhmm(sched.platform)}`);
+  } else if (cur === -1) {
     setNow(`${who} — start warming up in`, entries[0].what, countdown(first - t), `at ${hhmm(first)}`);
   } else if (entries[cur].platform) {
-    setNow(who, "On the platform", "Go!", `since ${hhmm(sched.platform)}`);
+    setNow(who, opener ? `On the platform — ${opener}` : "On the platform", "Go!", `since ${hhmm(sched.platform)}`);
   } else {
     const next = entries[cur + 1];
     setNow(`${who} — now: ${entries[cur].what}`, `Next: ${next.what}`, countdown(next.start - t), `at ${hhmm(next.start)}`);
@@ -580,6 +687,264 @@ function findItem(el) {
   if (!li) return [null, -1];
   const index = plan.items.findIndex((i) => String(i.id) === li.dataset.id);
   return [plan.items[index], index];
+}
+
+// -------------------------------------------------------- plate calculator
+
+// Competition plates, heaviest first, in kg. Every bar's worth of them is
+// assumed to be on hand, as it is in a warm-up room.
+const PLATES = [25, 20, 15, 10, 5, 2.5, 1.25, 0.5, 0.25];
+const POWER_BAR = 20;
+const COLLAR = 2.5; // each; a pair is 5 kg
+const PLATES_KEY = "warmups.plates.v1"; // { squat: { bar, collars }, ..., open }
+
+function plateSettings(lift) {
+  const all = readJSON(PLATES_KEY, {});
+  const mine = all[lift] || {};
+  // Only squats have a choice of bar; bench and deadlift use the power bar.
+  const bar = lift === "squat" && mine.bar === 25 ? 25 : POWER_BAR;
+  return { bar, collars: !!mine.collars, open: !!all.open };
+}
+function savePlateSettings(lift, change) {
+  const all = readJSON(PLATES_KEY, {});
+  if ("open" in change) all.open = change.open;
+  else all[lift] = { ...(all[lift] || {}), ...change };
+  writeJSON(PLATES_KEY, all);
+}
+
+// What goes on each side for `total` kg, or why it cannot be loaded.
+function loadBar(total, bar, collars) {
+  const fixed = bar + (collars ? 2 * COLLAR : 0);
+  if (total < fixed - 1e-9) return { error: `less than the bar${collars ? " and collars" : ""} (${fixed} kg)` };
+  let left = Math.round(((total - fixed) / 2) * 100) / 100;
+  const side = [];
+  for (const p of PLATES) {
+    while (left >= p - 1e-9) {
+      side.push(p);
+      left = Math.round((left - p) * 100) / 100;
+    }
+  }
+  return { side, short: left > 1e-9 ? left * 2 : 0 };
+}
+
+function describeLoad(total, bar, collars) {
+  const r = loadBar(total, bar, collars);
+  if (r.error) return { text: "", note: r.error };
+  const parts = [];
+  for (const p of r.side) {
+    const last = parts[parts.length - 1];
+    if (last && last.p === p) last.n++;
+    else parts.push({ p, n: 1 });
+  }
+  const text = parts.length ? parts.map(({ p, n }) => (n > 1 ? `${n}×${p}` : `${p}`)).join(" + ") + " a side" : "Empty bar";
+  const extras = [];
+  if (r.short) extras.push(`${+r.short.toFixed(2)} kg short — nearest is ${+(total - r.short).toFixed(2)} kg`);
+  return { text, note: extras.join(" · ") };
+}
+
+function renderPlates() {
+  if (!plan || !current) return;
+  const { bar, collars } = plateSettings(current.lift);
+  const squat = current.lift === "squat";
+  $("bar-field").hidden = !squat;
+  $("bar-fixed").hidden = squat;
+  $("bar").value = String(bar);
+  $("collars").checked = collars;
+
+  const lb = plan.unit === "lb";
+  $("plates-lb").hidden = !lb;
+  const list = $("plate-list");
+  list.replaceChildren();
+  if (!lb) {
+    const rows = plan.items
+      .filter((i) => i.kind === "weight" && num(i.weight) !== null)
+      .map((i) => ({ w: num(i.weight), what: "" }));
+    plan.attempts.forEach((a, i) => {
+      const w = num(a.weight);
+      if (w === null) return;
+      const lo = num(a.low);
+      const hi = num(a.high);
+      const range = a.mode === "range" && lo !== null && hi !== null ? ` (range ${kgs(lo)}–${kgs(hi)})` : "";
+      rows.push({ w, what: `${ATTEMPT_NAMES[i]}${range}` });
+    });
+    for (const { w, what } of rows) {
+      const d = describeLoad(w, bar, collars);
+      if (what) d.note = d.note ? `${what} · ${d.note}` : what;
+      const li = document.createElement("li");
+      const total = document.createElement("span");
+      total.className = "total";
+      total.textContent = `${+w.toFixed(2)} kg`;
+      const how = document.createElement("span");
+      const side = document.createElement("span");
+      side.className = "side";
+      side.textContent = d.text;
+      how.append(side);
+      if (d.note) {
+        const note = document.createElement("div");
+        note.className = "note";
+        note.textContent = d.note;
+        how.append(note);
+      }
+      li.append(total, how);
+      list.append(li);
+    }
+  }
+  const target = num($("plate-target").value);
+  const out = $("plate-result");
+  out.replaceChildren();
+  if (target !== null && !lb) {
+    const d = describeLoad(target, bar, collars);
+    out.append(d.text);
+    if (d.note) {
+      const note = document.createElement("div");
+      note.className = "note";
+      note.textContent = d.note;
+      out.append(note);
+    }
+  }
+}
+
+function wirePlates() {
+  // Once, here: setting it on every render would race the toggle event a
+  // click queues, and snap the calculator shut under the user's finger.
+  $("plates").open = !!readJSON(PLATES_KEY, {}).open;
+  $("plates").addEventListener("toggle", (e) => {
+    if (current) savePlateSettings(current.lift, { open: e.target.open });
+  });
+  $("bar").addEventListener("change", (e) => {
+    savePlateSettings(current.lift, { bar: Number(e.target.value) });
+    renderPlates();
+  });
+  $("collars").addEventListener("change", (e) => {
+    savePlateSettings(current.lift, { collars: e.target.checked });
+    renderPlates();
+  });
+  $("plate-target").addEventListener("input", renderPlates);
+}
+
+// ----------------------------------------------------------- notifications
+//
+// A page cannot remind anyone once the phone locks - its timers stop - so the
+// server sends them as web push, and sw.js shows them. Each phone follows one
+// lifter and lift: whichever is open here, following along when it changes.
+// The server forgets subscriptions on a restart (its key changes with it), so
+// the page re-subscribes when it sees a new boot ID.
+
+const NOTIFY_KEY = "warmups.notify.v1"; // { on, boot }
+
+function notifySupported() {
+  return "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+}
+
+function b64ToBytes(b64) {
+  const s = atob(b64.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(b64.length / 4) * 4, "="));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+function bytesToB64(buf) {
+  return btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function renderNotify() {
+  const field = $("notify-field");
+  const hint = $("notify-hint");
+  if (!current) {
+    field.hidden = true;
+    hint.hidden = true;
+    return;
+  }
+  if (!notifySupported()) {
+    field.hidden = true;
+    const ios = /iPhone|iPad|iPod/.test(navigator.userAgent);
+    hint.textContent = ios
+      ? "For notifications on iPhone: tap Share → Add to Home Screen, then open Warm-ups from there."
+      : "This browser can't show notifications.";
+    hint.hidden = false;
+    return;
+  }
+  field.hidden = false;
+  const on = !!readJSON(NOTIFY_KEY, {}).on;
+  $("notify").checked = on;
+  $("notify-label").textContent = on
+    ? `Notifying this phone for ${current.name} · ${LIFT_NAMES[current.lift]}`
+    : `Notify this phone when each of ${current.name}'s warm-ups is due`;
+  hint.hidden = !(on && Notification.permission === "denied");
+  if (!hint.hidden) hint.textContent = "Notifications are blocked for this site in your browser's settings.";
+}
+
+// Subscribes (or re-points) this phone at the open lifter and lift.
+async function notifyOn({ ask }) {
+  if (!current || !notifySupported()) return false;
+  let perm = Notification.permission;
+  if (perm === "default" && ask) perm = await Notification.requestPermission();
+  if (perm !== "granted") {
+    writeJSON(NOTIFY_KEY, { on: false });
+    renderNotify();
+    if (ask) setSync("Notifications weren't allowed, so none will be sent.", true);
+    return false;
+  }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const { key } = await api("GET", "/api/push/key");
+    let sub = await reg.pushManager.getSubscription();
+    // A subscription made with the key of an earlier server run is dead.
+    if (sub && bytesToB64(sub.options.applicationServerKey) !== key) {
+      await sub.unsubscribe();
+      sub = null;
+    }
+    sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
+    await api("PUT", "/api/push", {
+      subscription: sub.toJSON(),
+      lifter: current.name,
+      lift: current.lift,
+      tzOffset: -new Date().getTimezoneOffset(),
+    });
+    writeJSON(NOTIFY_KEY, { on: true, boot: serverBoot });
+    renderNotify();
+    return true;
+  } catch (e) {
+    writeJSON(NOTIFY_KEY, { on: false });
+    renderNotify();
+    setSync(`Couldn't turn on notifications: ${e.message}`, true);
+    return false;
+  }
+}
+
+async function notifyOff() {
+  writeJSON(NOTIFY_KEY, { on: false });
+  renderNotify();
+  if (!notifySupported()) return;
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
+      await api("DELETE", "/api/push", { endpoint: sub.endpoint }).catch(() => {});
+      await sub.unsubscribe();
+    }
+  } catch (_) {
+    // Already gone; the server drops it on its next failed send anyway.
+  }
+}
+
+// After switching lifter or lift, or when the server has restarted.
+function notifyFollow() {
+  const state = readJSON(NOTIFY_KEY, {});
+  if (state.on && current) notifyOn({ ask: false });
+  renderNotify();
+}
+
+function wireNotify() {
+  if (notifySupported()) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+  $("notify").addEventListener("change", async (e) => {
+    if (e.target.checked) {
+      setSync("Turning on notifications…");
+      if (await notifyOn({ ask: true })) setSync(`Notifications on — you should get a test one now.`);
+    } else {
+      await notifyOff();
+      setSync("Notifications off for this phone.");
+    }
+  });
 }
 
 // ------------------------------------------------------------ wiring it up
@@ -627,6 +992,7 @@ async function deleteLifter() {
 
 // Back to choosing a lifter, forgetting this phone's copy of the open one.
 function closeLifter(message) {
+  if (readJSON(NOTIFY_KEY, {}).on) notifyOff();
   clearTimeout(saveTimer);
   saveTimer = null;
   dirty = false;
@@ -661,12 +1027,13 @@ function init() {
   $("gap").addEventListener("input", (e) => {
     plan.gap = e.target.value;
     // The per-item placeholders show the default, so they follow it.
-    document.querySelectorAll(".item-gap").forEach((g) => (g.placeholder = String(num(plan.gap) ?? 5)));
+    document.querySelectorAll(".item-gap").forEach((g) => (g.placeholder = String(num(plan.gap) ?? DEFAULT_GAP)));
     edited();
   });
   $("unit").addEventListener("change", (e) => {
     plan.unit = e.target.value;
     renderItems();
+    renderAttempts();
     edited();
   });
 
@@ -716,13 +1083,16 @@ function init() {
   $("add-weight").addEventListener("click", () => addItem({ kind: "weight" }, ".weight"));
   $("add-other").addEventListener("click", () => addItem({ kind: "other" }, ".text"));
   $("reset").addEventListener("click", () => {
-    if (!confirm(`Replace ${current.name}'s ${current.lift} warm-ups with the example?`)) return;
-    plan = example(current.lift, plan.unit);
+    if (!confirm(`Clear ${current.name}'s ${current.lift} warm-ups?`)) return;
+    plan = { ...plan, items: [] };
     renderPlan();
     edited();
   });
 
   setupWakeLock();
+  wirePlates();
+  wireAttempts();
+  wireNotify();
 
   // A link with ?lifter=&lift= opens that plan; otherwise the last one opened
   // on this phone.

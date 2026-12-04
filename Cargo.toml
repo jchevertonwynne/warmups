@@ -17,6 +17,16 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Web push (src/push.rs): VAPID signing and RFC 8291 payload encryption, all
+# pure Rust so the static musl build needs no OpenSSL, and an HTTPS client
+# with its roots compiled in, since the scratch image has no CA store.
+p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2-push = { package = "sha2", version = "0.10" }
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

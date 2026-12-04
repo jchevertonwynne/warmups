@@ -7,6 +7,20 @@ between warm-ups, and the warm-ups in order — weights (`kg × reps`) or anythi
 else (bands, mobility, belt on…). The page works the schedule backwards from the
 platform, tells you when to start, and counts down to each next thing.
 
+- **Starts empty.** A new plan has no warm-ups to delete first; add your own
+  with **+ Weight** / **+ Other**. The default gap is 10 minutes.
+- **Attempts.** Opener, second and third for each lift: an exact weight, or a
+  range with the weight you'll take by default. The opener shows on the
+  platform row and in the platform notification.
+- **Plate calculator.** A drop-down that lists the plates a side for every
+  warm-up and attempt, plus any weight you type. Squats can use a power bar
+  (20 kg) or a squat bar (25 kg); bench and deadlift use the power bar. 2.5 kg
+  collars on or off, remembered per lift on each phone.
+- **Notifications.** Tick *Notify this phone* and the phone buzzes when each of
+  the open lifter's warm-ups is due, and when it's time for the platform,
+  even with the screen locked. It follows whichever lifter and lift is open.
+  On iPhone, add the page to the Home Screen first (Share → Add to Home
+  Screen) and open it from there: iOS only notifies for home-screen web apps.
 - **Per-item gaps.** Each warm-up's gap is the time from starting it to starting
   whatever comes next; leave it blank to use the default.
 - **Flight running late?** The −5/−1/+1/+5 buttons shift the ETA and the whole
@@ -40,6 +54,26 @@ Because the site is public, everything the server holds is capped
 request bodies, and plans are typed and validated rather than stored as given.
 The worst a stranger can do is fill the table, which a restart empties.
 
+### Notifications
+
+A page can't remind anyone once the phone locks (its timers stop), so the
+server sends them as standard web push and `static/sw.js` shows them. Each
+subscribed phone names one lifter and lift; a loop in `src/push.rs` checks every
+5 seconds and reads the plan fresh, so a coach moving the ETA on another
+device moves the notifications too. A reminder more than 2 minutes late is
+dropped rather than sent.
+
+The protocol is implemented directly (VAPID, RFC 8292; aes128gcm payload
+encryption, RFC 8291) with pure-Rust crypto, so the static image still needs no
+OpenSSL. The VAPID key is generated at start-up, so a restart drops every
+subscription along with the plans; pages re-subscribe when they see the new
+boot ID, which means a phone locked through a deploy gets no more reminders
+until it's opened again.
+
+Because anyone can subscribe, the server only ever POSTs to the browsers' push
+services (FCM, Mozilla, Apple, WNS), never to an arbitrary URL, and keeps at
+most 500 subscriptions.
+
 ### API
 
 | | |
@@ -49,6 +83,9 @@ The worst a stranger can do is fill the table, which a restart empties.
 | `PUT /api/lifters/{name}` | add a lifter (idempotent) |
 | `DELETE /api/lifters/{name}` | delete a lifter and all their plans |
 | `PUT /api/lifters/{name}/{squat\|bench\|deadlift}` | save a plan; creates the lifter if needed |
+| `GET /api/push/key` | the VAPID public key to subscribe with |
+| `PUT /api/push` | point this phone's notifications at a lifter and lift |
+| `DELETE /api/push` | stop this phone's notifications |
 
 Names are matched ignoring case and surrounding spaces.
 
