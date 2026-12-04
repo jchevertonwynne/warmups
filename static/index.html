@@ -15,6 +15,31 @@
   </header>
 
   <main>
+    <section class="card who">
+      <div class="row lifter-row">
+        <label class="field">
+          <span>Lifter</span>
+          <select id="lifter">
+            <option value="">Choose a lifter…</option>
+          </select>
+        </label>
+        <button type="button" id="add-lifter">+ New</button>
+        <button type="button" id="delete-lifter" class="danger" hidden>Delete</button>
+      </div>
+      <div class="tabs" role="group" aria-label="Lift" id="lifts" hidden>
+        <button type="button" data-lift="squat" aria-pressed="true">Squat</button>
+        <button type="button" data-lift="bench" aria-pressed="false">Bench</button>
+        <button type="button" data-lift="deadlift" aria-pressed="false">Deadlift</button>
+      </div>
+      <p class="sync" id="sync" aria-live="polite"></p>
+    </section>
+
+    <section class="card empty" id="empty">
+      <p>Add yourself with <strong>+ New</strong>, or pick your name if it's already there. Each lifter gets a separate warm-up plan for squat, bench and deadlift.</p>
+      <p class="hint">There's no login: anyone with this link can see and edit any lifter. Plans live in the server's memory, so a restart forgets them — this phone keeps a copy and puts it back.</p>
+    </section>
+
+    <div id="plan" hidden>
     <section class="now" id="now" aria-live="polite">
       <div class="now-label" id="now-label">Next up</div>
       <div class="now-what" id="now-what">&nbsp;</div>
@@ -71,9 +96,10 @@
         <button type="button" id="reset" class="danger">Reset to example</button>
       </div>
     </section>
+    </div>
   </main>
 
-  <footer>Saved on this device only. Times are this phone's clock.</footer>
+  <footer>Times are this phone's clock.</footer>
 
   <template id="item-template">
     <li class="item">
@@ -83,7 +109,7 @@
           <option value="other">Other</option>
         </select>
         <span class="weight-fields">
-          <input class="kg" type="number" min="0" step="0.5" inputmode="decimal" placeholder="Weight" aria-label="Weight">
+          <input class="weight" type="number" min="0" step="0.5" inputmode="decimal" placeholder="Weight" aria-label="Weight">
           <span class="unit-label">kg</span>
           <span class="times">×</span>
           <input class="reps" type="number" min="1" step="1" inputmode="numeric" placeholder="Reps" aria-label="Reps">

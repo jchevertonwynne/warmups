@@ -137,7 +137,7 @@ button.danger { color: var(--danger); }
 .item-main { display: flex; gap: .4rem; align-items: center; flex: 1 1 16rem; min-width: 0; }
 .item-side { display: flex; gap: .3rem; align-items: center; margin-left: auto; }
 .weight-fields { display: flex; gap: .35rem; align-items: center; flex: 1; min-width: 0; }
-.kg { width: 5.5rem; }
+.weight { width: 5.5rem; }
 .reps { width: 4rem; }
 .text { flex: 1; min-width: 0; }
 .unit-label, .times { color: var(--muted); }
@@ -152,5 +152,19 @@ button.danger { color: var(--danger); }
 .options { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--line); align-items: center; }
 
 footer { color: var(--muted); font-size: .8rem; text-align: center; padding: 1.5rem 1rem 2rem; }
+
+/* ------------------------------------------------------ lifter and lift */
+
+.who { margin-top: 1rem; }
+.lifter-row { align-items: flex-end; }
+.lifter-row .field { flex: 1 1 7rem; min-width: 0; }
+.lifter-row select { width: 100%; }
+.tabs { display: flex; gap: .4rem; margin-top: .9rem; }
+.tabs button { flex: 1; font-weight: 600; }
+.tabs button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.sync { margin: .6rem 0 0; font-size: .85rem; color: var(--muted); min-height: 1.2em; }
+.sync.error { color: var(--danger); }
+.empty p { margin: 0 0 .5rem; }
+.empty p:last-child { margin: 0; }
 
 [hidden] { display: none !important; }

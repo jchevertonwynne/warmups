@@ -13,15 +13,53 @@ platform, tells you when to start, and counts down to each next thing.
   schedule with it.
 - **Keep screen on** uses the Screen Wake Lock API so the phone doesn't lock
   between sets.
-- Everything is saved in the browser's `localStorage`; nothing leaves the phone.
+- **Lifters, and a plan per lift.** Pick your name (or add it with **+ New**),
+  then switch between Squat, Bench and Deadlift — each has its own platform
+  time and warm-ups. There's no login: anyone with the link can see and edit
+  any lifter.
+- **Any device.** Plans save to the server as you type, so a coach can set them
+  up and the lifter can watch the countdown on their own phone; an open page
+  picks up the other's changes within ten seconds. `?lifter=Sam&lift=bench`
+  links straight to a plan.
+
+### Where the plans live
+
+In the server's memory only — no disk, no database — so the app is still
+stateless to the cluster: no volume and nothing for the backup job. A restart
+or a deploy forgets every plan. Each page keeps a copy of the plans it has
+opened in `localStorage` and puts back any the server has lost, so the phone
+you used at the meet has your plans even across a redeploy.
+
+To tell "the server restarted" from "someone deleted this lifter", every API
+response carries an `X-Warmups-Boot` header that changes on each start. A page
+only restores a missing lifter when the boot ID has changed since it last saw
+them, so a phone left open on a deleted lifter doesn't bring them back.
+
+Because the site is public, everything the server holds is capped
+(`src/plans.rs`): 200 lifters, 40-character names, 40 items per plan, 16 KB
+request bodies, and plans are typed and validated rather than stored as given.
+The worst a stranger can do is fill the table, which a restart empties.
+
+### API
+
+| | |
+|---|---|
+| `GET /api/lifters` | every lifter and which lifts they have a plan for |
+| `GET /api/lifters/{name}` | a lifter's plans, each with a revision number |
+| `PUT /api/lifters/{name}` | add a lifter (idempotent) |
+| `DELETE /api/lifters/{name}` | delete a lifter and all their plans |
+| `PUT /api/lifters/{name}/{squat\|bench\|deadlift}` | save a plan; creates the lifter if needed |
+
+Names are matched ignoring case and surrounding spaces.
 
 ## How it's built
 
-All the logic is in [`static/app.js`](static/app.js). The Rust server (from
-[app-template](https://github.com/jchevertonwynne/app-template)) only serves the
+The timing logic is in [`static/app.js`](static/app.js). The Rust server (from
+[app-template](https://github.com/jchevertonwynne/app-template)) serves the
 three files in `static/`, compiled into the binary with `include_str!`, under a
-strict Content-Security-Policy, plus the `/healthz` and `/metrics` the cluster
-expects. It holds no data, so it is deployed stateless.
+strict Content-Security-Policy, plus the plans API above and the `/healthz` and
+`/metrics` the cluster expects. It must run as a single replica: a second pod
+would hold a second, different set of plans.
 
 ```sh
 make run     # http://localhost:8097

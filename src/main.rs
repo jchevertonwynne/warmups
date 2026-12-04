@@ -1,16 +1,20 @@
 //! A powerlifting warm-up timer, served at pl.jchevertonwynne.uk.
 //!
-//! The app is three static files compiled into the binary; all the timing
-//! logic runs in the browser (static/app.js) and the lifter's list is kept in
-//! their own localStorage. The server holds nothing, so it is stateless and
-//! the rest of this file is the shape the cluster expects.
+//! The page is three static files compiled into the binary, and all the
+//! timing logic runs in the browser (static/app.js). The server's one job
+//! beyond serving them is the plans: each lifter's warm-ups for squat, bench
+//! and deadlift, held in memory so any device can open them (src/plans.rs).
+//! There is no disk, so the cluster still treats the app as stateless.
+
+mod plans;
 
 use std::net::SocketAddr;
 
 use axum::Router;
-use axum::http::header;
-use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::extract::DefaultBodyLimit;
+use axum::http::{HeaderValue, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, put};
 use clap::Parser;
 
 /// What this app calls itself to Tempo, Pyroscope and the homelab dashboard.
@@ -40,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
     // up, if it does — is a JSON line in Loki.
     let tracing = homelab::init(SERVICE, &args.otel_endpoint)?;
     homelab::profiling::spawn(args.pprof_addr);
-    let served = homelab::serve::run(args.addr, app()).await;
+    let served = homelab::serve::run(args.addr, app(plans::Store::default())).await;
     // Once the server has drained, so the last batch of spans is delivered.
     tracing.shutdown().await;
     served
@@ -49,9 +53,26 @@ async fn main() -> anyhow::Result<()> {
 /// Every route goes in before `instrument`, which only wraps the routes that
 /// exist when it runs: one added after it is served, but never counted or
 /// traced.
-fn app() -> Router {
+fn app(store: plans::Store) -> Router {
+    let api = Router::new()
+        .route("/api/lifters", get(plans::list))
+        .route(
+            "/api/lifters/{name}",
+            get(plans::get_lifter)
+                .put(plans::put_lifter)
+                .delete(plans::delete_lifter),
+        )
+        .route("/api/lifters/{name}/{lift}", put(plans::put_plan))
+        .layer(DefaultBodyLimit::max(plans::MAX_BODY_BYTES))
+        .layer(axum::middleware::map_response(no_store))
+        .layer(axum::middleware::map_response_with_state(
+            store.clone(),
+            with_boot,
+        ))
+        .with_state(store);
     homelab::http::instrument(
         Router::new()
+            .merge(api)
             .route("/healthz", get(healthz))
             .route("/", get(index))
             .route("/app.js", get(script))
@@ -74,11 +95,30 @@ async fn healthz() -> impl IntoResponse {
     )
 }
 
+/// Plans change under the page's feet, so no cache between it and the server
+/// may answer for them.
+async fn no_store(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+/// Which run of the server answered; see plans::Store::boot.
+async fn with_boot(
+    axum::extract::State(store): axum::extract::State<plans::Store>,
+    mut res: Response,
+) -> Response {
+    if let Ok(v) = HeaderValue::from_str(store.boot()) {
+        res.headers_mut().insert("x-warmups-boot", v);
+    }
+    res
+}
+
 /// Scripts and styles only from this origin, so nothing inline runs even if
-/// something user-typed ever reached the DOM as markup. The page never fetches
-/// anything, hence connect-src 'none'.
+/// something user-typed ever reached the DOM as markup. The page fetches only
+/// its own API, hence connect-src 'self'.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-                   img-src 'self'; connect-src 'none'; base-uri 'none'; \
+                   img-src 'self'; connect-src 'self'; base-uri 'none'; \
                    form-action 'none'; frame-ancestors 'none'";
 
 /// no-cache rather than no-store: the browser keeps a copy but revalidates,
@@ -128,7 +168,7 @@ mod tests {
 
     async fn get(path: &str) -> (StatusCode, String) {
         let req = Request::builder().uri(path).body(Body::empty()).unwrap();
-        let res = app().oneshot(req).await.unwrap();
+        let res = app(plans::Store::default()).oneshot(req).await.unwrap();
         let status = res.status();
         let body = res.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8(body.to_vec()).unwrap())
@@ -160,6 +200,154 @@ mod tests {
         let series =
             r#"http_request_duration_seconds_count{method="GET",route="GET /",status="200"}"#;
         assert!(metrics.contains(series), "missing {series} in\n{metrics}");
+    }
+
+    async fn call(
+        app: &Router,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if body.is_some() {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
+        let req = req
+            .body(Body::from(body.unwrap_or_default().to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    const PLAN: &str = r#"{"eta":"10:30","gap":5,"unit":"kg","items":[
+        {"kind":"other","text":"Bands","gap":10},
+        {"kind":"weight","weight":60,"reps":5}]}"#;
+
+    #[tokio::test]
+    async fn a_saved_plan_comes_back_for_any_spelling_of_the_name() {
+        let app = app(plans::Store::default());
+        let (status, saved) = call(&app, "PUT", "/api/lifters/Sam/squat", Some(PLAN)).await;
+        assert_eq!(status, StatusCode::OK);
+        let rev = saved["rev"].as_u64().unwrap();
+
+        let (status, lifter) = call(&app, "GET", "/api/lifters/%20sam%20", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(lifter["name"], "Sam");
+        assert_eq!(lifter["plans"]["squat"]["rev"], rev);
+        assert_eq!(lifter["plans"]["squat"]["plan"]["items"][1]["weight"], 60.0);
+        assert!(lifter["plans"].get("bench").is_none());
+
+        let (_, all) = call(&app, "GET", "/api/lifters", None).await;
+        assert_eq!(
+            all,
+            serde_json::json!([{"name": "Sam", "lifts": ["squat"]}])
+        );
+
+        // Saving again moves the revision on, which is what a second device
+        // polls for.
+        let (_, again) = call(&app, "PUT", "/api/lifters/sam/squat", Some(PLAN)).await;
+        assert!(again["rev"].as_u64().unwrap() > rev);
+    }
+
+    #[tokio::test]
+    async fn lifters_are_created_and_deleted() {
+        let app = app(plans::Store::default());
+        assert_eq!(
+            call(&app, "GET", "/api/lifters/Alex", None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "PUT", "/api/lifters/Alex", None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/lifters/alex", None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/api/lifters/ALEX", None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            call(&app, "GET", "/api/lifters", None).await.1,
+            serde_json::json!([])
+        );
+    }
+
+    // Public, with no login: everything a stranger can make it hold is capped.
+    #[tokio::test]
+    async fn refuses_what_it_should_not_hold() {
+        let app = app(plans::Store::default());
+        let put = |path: &'static str, body: String| {
+            let app = app.clone();
+            async move { call(&app, "PUT", path, Some(&body)).await.0 }
+        };
+        let plan = |f: &dyn Fn(&mut serde_json::Value)| {
+            let mut v: serde_json::Value = serde_json::from_str(PLAN).unwrap();
+            f(&mut v);
+            v.to_string()
+        };
+        assert_eq!(
+            put("/api/lifters/Sam/overhead", PLAN.into()).await,
+            StatusCode::NOT_FOUND
+        );
+        for bad in [
+            plan(&|v| v["eta"] = "25:00".into()),
+            plan(&|v| v["eta"] = "9:30".into()),
+            plan(&|v| v["gap"] = 0.into()),
+            plan(&|v| v["items"][0]["text"] = "x".repeat(81).into()),
+            plan(&|v| v["items"] = serde_json::Value::Array(vec![v["items"][1].clone(); 41])),
+        ] {
+            assert_eq!(
+                put("/api/lifters/Sam/squat", bad.clone()).await,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{bad}"
+            );
+        }
+        // Not a field the plan has: rejected rather than stored.
+        let extra = plan(&|v| v["notes"] = "x".into());
+        assert!(put("/api/lifters/Sam/squat", extra).await.is_client_error());
+        let huge = format!(r#"{{"pad":"{}"}}"#, "x".repeat(plans::MAX_BODY_BYTES));
+        assert_eq!(
+            put("/api/lifters/Sam/squat", huge).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let long_name = format!("/api/lifters/{}", "a".repeat(plans::MAX_NAME_CHARS + 1));
+        assert_eq!(
+            call(&app, "PUT", &long_name, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        for i in 0..plans::MAX_LIFTERS {
+            let path = format!("/api/lifters/l{i}");
+            assert_eq!(call(&app, "PUT", &path, None).await.0, StatusCode::OK);
+        }
+        assert_eq!(
+            call(&app, "PUT", "/api/lifters/one-too-many", None).await.0,
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+        // An existing lifter can still save.
+        assert_eq!(
+            put("/api/lifters/l0/bench", PLAN.into()).await,
+            StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn api_answers_are_never_cached() {
+        let req = Request::builder()
+            .uri("/api/lifters")
+            .body(Body::empty())
+            .unwrap();
+        let store = plans::Store::default();
+        let res = app(store.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        // What lets a page tell a deleted lifter from a restart.
+        assert_eq!(res.headers()["x-warmups-boot"], store.boot());
+        assert_ne!(plans::Store::default().boot(), store.boot());
     }
 
     // The Deployment that scripts/new-app.sh writes passes these.
