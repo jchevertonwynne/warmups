@@ -212,7 +212,8 @@ function takeLegacy() {
 // ------------------------------------------------------------------ server
 
 const enc = encodeURIComponent;
-let serverBoot = null; // which run of the server answered last
+let serverBoot = null; // which set of plans the server holds; new if it lost them
+let serverPush = null; // which push key subscriptions must be made against
 
 async function api(method, path, body) {
   const res = await fetch(path, {
@@ -221,6 +222,7 @@ async function api(method, path, body) {
     body: body ? JSON.stringify(body) : undefined,
   });
   serverBoot = res.headers.get("X-Warmups-Boot") || serverBoot;
+  serverPush = res.headers.get("X-Warmups-Push") || serverPush;
   if (res.status === 404 && method === "GET") return null;
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -454,7 +456,9 @@ async function open(name, lift) {
 async function poll() {
   if (!current || saving || saveTimer) return;
   const notify = readJSON(NOTIFY_KEY, {});
-  if (notify.on && serverBoot && notify.boot && notify.boot !== serverBoot) notifyFollow();
+  // The server's push key changed (it lost push.json, or has no disk):
+  // this phone's subscription is dead, so make a new one.
+  if (notify.on && serverPush && notify.key !== serverPush) notifyFollow();
   if (dirty) {
     await save(); // An earlier save failed; try it again.
     return;
@@ -868,8 +872,8 @@ function wirePlates() {
 // A page cannot remind anyone once the phone locks - its timers stop - so the
 // server sends them as web push, and sw.js shows them. Each phone follows one
 // lifter and lift: whichever is open here, following along when it changes.
-// The server forgets subscriptions on a restart (its key changes with it), so
-// the page re-subscribes when it sees a new boot ID.
+// The server keeps subscriptions on disk; if it ever loses them its push key
+// changes too (the X-Warmups-Push header), and the page re-subscribes.
 
 const NOTIFY_KEY = "warmups.notify.v1"; // { on, boot }
 
@@ -942,7 +946,7 @@ async function notifyOn({ ask }) {
       // switch of lifter or lift.
       hello: ask,
     });
-    writeJSON(NOTIFY_KEY, { on: true, boot: serverBoot });
+    writeJSON(NOTIFY_KEY, { on: true, key: serverPush });
     renderNotify();
     return true;
   } catch (e) {

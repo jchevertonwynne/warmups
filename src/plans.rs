@@ -1,11 +1,12 @@
-//! Lifters and their warm-up plans, one per lift, held in memory only.
+//! Lifters and their warm-up plans, one per lift.
 //!
-//! Memory, not disk, on purpose: a plan is a few dozen bytes that the lifter
-//! re-types for each meet, and keeping it off disk keeps the app stateless in
-//! the cluster's terms - no volume, nothing for the backup job. The cost is
-//! that a restart or a deploy forgets everything; the page keeps its own copy
-//! of the plans it has seen and puts them back (see static/app.js), which
-//! covers the case that matters: the lifter's own phone at the meet.
+//! Held in memory and, with --data-dir, saved to plans.json there after every
+//! change (src/disk.rs), so a restart or a deploy keeps them. Without a data
+//! directory - tests, a local `make run` - they live in memory only.
+//!
+//! The page also keeps its own copy of every plan it has seen and puts back
+//! any the server is missing, which is what covers the data directory itself
+//! being lost; see `boot` below for how it tells that apart from a delete.
 //!
 //! The site is public and there is no login - anyone with the link can pick a
 //! name - so everything a caller can make the server hold is capped: the
@@ -13,13 +14,16 @@
 //! The worst a stranger can do is fill the table, which a restart empties.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::path::Path as FsPath;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+
+use crate::disk::{self, Saver};
 
 /// Enough for a club; small enough that the whole table is a few hundred KB.
 pub const MAX_LIFTERS: usize = 200;
@@ -183,7 +187,7 @@ impl Plan {
 
 /// A plan and a revision that goes up every time it is saved, so a second
 /// device can tell that it changed without comparing the whole thing.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Saved {
     pub rev: u64,
     pub plan: Plan,
@@ -200,25 +204,50 @@ struct Lifter {
 #[derive(Clone)]
 pub struct Store {
     inner: Arc<Mutex<Inner>>,
-    /// Different every time the process starts. A page that finds a lifter
-    /// missing compares it with the one it last saw them under: the same means
-    /// someone deleted them, different means a restart forgot them and the
-    /// page should put its copy back. Without it the two look identical, and a
-    /// phone left open on a deleted lifter quietly brings them back.
+    /// Names this set of plans: new when the store starts empty, and kept in
+    /// plans.json so it survives restarts with the data. A page that finds a
+    /// lifter missing compares it with the one it last saw them under: the
+    /// same means someone deleted them, different means the server lost its
+    /// data and the page should put its copy back. Without it the two look
+    /// identical, and a phone left open on a deleted lifter brings them back.
+    ///
+    /// (The header that carries it is still called X-Warmups-Boot, from when
+    /// a boot was the only way data was lost.)
     boot: String,
+    saver: Arc<OnceLock<Saver>>,
+}
+
+fn new_boot() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    format!("{nanos:x}")
 }
 
 impl Default for Store {
     fn default() -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
         Store {
             inner: Arc::default(),
-            boot: format!("{nanos:x}"),
+            boot: new_boot(),
+            saver: Arc::default(),
         }
     }
+}
+
+/// plans.json. Lifters by display name; the folded key is derived on load.
+#[derive(Serialize, Deserialize)]
+struct File {
+    version: u32,
+    boot: String,
+    rev: u64,
+    lifters: Vec<LifterFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LifterFile {
+    name: String,
+    plans: BTreeMap<Lift, Saved>,
 }
 
 #[derive(Default)]
@@ -240,6 +269,74 @@ pub fn clean_name(raw: &str) -> Option<(String, String)> {
 }
 
 impl Store {
+    /// Loads plans.json from `path` (or starts empty if there is none) and
+    /// keeps it up to date from then on.
+    pub fn open(path: &FsPath) -> anyhow::Result<Store> {
+        let mut store = Store::default();
+        if let Some(file) = disk::read::<File>(path)? {
+            let mut inner = store.lock();
+            inner.rev = file.rev;
+            for l in file.lifters {
+                let Some((key, name)) = clean_name(&l.name) else {
+                    tracing::warn!(name = %l.name, "skipping a lifter whose name is no longer valid");
+                    continue;
+                };
+                inner.lifters.insert(
+                    key,
+                    Lifter {
+                        name,
+                        plans: l.plans,
+                    },
+                );
+            }
+            drop(inner);
+            store.boot = file.boot;
+            tracing::info!(
+                lifters = store.lock().lifters.len(),
+                file = %path.display(),
+                "loaded plans"
+            );
+        }
+        let snap = store.clone();
+        let saver = Saver::start(path.to_path_buf(), "plans", move || snap.snapshot())?;
+        let _ = store.saver.set(saver);
+        Ok(store)
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        let inner = self.lock();
+        let file = File {
+            version: 1,
+            boot: self.boot.clone(),
+            rev: inner.rev,
+            lifters: inner
+                .lifters
+                .values()
+                .map(|l| LifterFile {
+                    name: l.name.clone(),
+                    plans: l.plans.clone(),
+                })
+                .collect(),
+        };
+        serde_json::to_vec_pretty(&file).expect("plans always serialize")
+    }
+
+    /// After every change: saved to disk shortly, when there is a disk.
+    fn changed(&self) {
+        if let Some(s) = self.saver.get() {
+            s.changed();
+        }
+    }
+
+    /// On shutdown, after the last request: nothing waits for the debounce.
+    pub fn flush(&self) {
+        if let Some(s) = self.saver.get()
+            && let Err(e) = s.save_now()
+        {
+            tracing::error!(error = %e, "could not save plans on shutdown");
+        }
+    }
+
     pub fn boot(&self) -> &str {
         &self.boot
     }
@@ -328,6 +425,8 @@ pub async fn put_lifter(State(store): State<Store>, Path(name): Path<String>) ->
         );
     }
     let name = inner.lifters[&key].name.clone();
+    drop(inner);
+    store.changed();
     Json(serde_json::json!({ "name": name })).into_response()
 }
 
@@ -335,7 +434,9 @@ pub async fn delete_lifter(State(store): State<Store>, Path(name): Path<String>)
     let Some((key, _)) = clean_name(&name) else {
         return bad(StatusCode::BAD_REQUEST, "bad name");
     };
-    store.lock().lifters.remove(&key);
+    if store.lock().lifters.remove(&key).is_some() {
+        store.changed();
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -369,5 +470,90 @@ pub async fn put_plan(
         ..Default::default()
     });
     lifter.plans.insert(lift, Saved { rev, plan });
+    drop(inner);
+    store.changed();
     Json(serde_json::json!({ "rev": rev })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan() -> Plan {
+        serde_json::from_str(
+            r#"{"eta":"10:00","gap":10,"unit":"kg","items":[{"kind":"weight","weight":60,"reps":5}],
+                "attempts":[{"weight":157.5,"low":155,"high":160}]}"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn plans_and_their_boot_survive_a_restart() {
+        let dir = crate::disk::temp_dir("plans");
+        let path = dir.join("plans.json");
+        let first = Store::open(&path).unwrap();
+        let boot = first.boot().to_string();
+        {
+            let mut inner = first.lock();
+            inner.rev = 7;
+            let mut l = Lifter {
+                name: "Sam Smith".into(),
+                ..Default::default()
+            };
+            l.plans.insert(
+                Lift::Bench,
+                Saved {
+                    rev: 7,
+                    plan: plan(),
+                },
+            );
+            inner.lifters.insert("sam smith".into(), l);
+        }
+        first.flush();
+
+        let again = Store::open(&path).unwrap();
+        assert_eq!(again.boot(), boot, "same data, same boot: no page restores");
+        let (name, p) = again.plan("sam smith", Lift::Bench).unwrap();
+        assert_eq!(name, "Sam Smith");
+        assert_eq!(p, plan());
+        assert_eq!(again.lock().rev, 7, "revisions carry on, never reused");
+
+        // Losing the file is losing the data: a new boot, so pages restore.
+        std::fs::remove_file(&path).unwrap();
+        let fresh = Store::open(&path).unwrap();
+        assert_ne!(fresh.boot(), boot);
+        assert!(fresh.plan("sam smith", Lift::Bench).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_change_is_saved_without_a_flush() {
+        let dir = crate::disk::temp_dir("plans-bg");
+        let path = dir.join("plans.json");
+        let store = Store::open(&path).unwrap();
+        store.lock().lifters.insert(
+            "jo".into(),
+            Lifter {
+                name: "Jo".into(),
+                ..Default::default()
+            },
+        );
+        store.changed();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["lifters"][0]["name"], "Jo");
+    }
+
+    #[test]
+    fn a_corrupt_file_stops_the_start_rather_than_being_overwritten() {
+        let dir = crate::disk::temp_dir("plans-bad");
+        let path = dir.join("plans.json");
+        std::fs::write(&path, b"{\"version\":1,\"lifters\":").unwrap();
+        assert!(Store::open(&path).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\"version\":1,\"lifters\":",
+            "left alone"
+        );
+    }
 }

@@ -6,6 +6,7 @@
 //! and deadlift, held in memory so any device can open them (src/plans.rs).
 //! There is no disk, so the cluster still treats the app as stateless.
 
+mod disk;
 mod plans;
 mod push;
 
@@ -36,6 +37,10 @@ struct Args {
     /// Address for the pprof endpoints. Never expose it outside the cluster.
     #[arg(long, default_value = "0.0.0.0:6060")]
     pprof_addr: SocketAddr,
+    /// Directory to keep plans.json and push.json in, so they survive a
+    /// restart. Without it everything is held in memory only.
+    #[arg(long)]
+    data_dir: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -45,10 +50,24 @@ async fn main() -> anyhow::Result<()> {
     // up, if it does — is a JSON line in Loki.
     let tracing = homelab::init(SERVICE, &args.otel_endpoint)?;
     homelab::profiling::spawn(args.pprof_addr);
-    let store = plans::Store::default();
-    let push = push::Push::new(store.clone());
+    let (store, push) = match &args.data_dir {
+        Some(dir) => {
+            let store = plans::Store::open(&dir.join("plans.json"))?;
+            let push = push::Push::open(store.clone(), &dir.join("push.json"))?;
+            (store, push)
+        }
+        None => {
+            tracing::warn!("no --data-dir: plans and subscriptions are held in memory only");
+            let store = plans::Store::default();
+            (store.clone(), push::Push::new(store))
+        }
+    };
     push.clone().spawn();
-    let served = homelab::serve::run(args.addr, app(store, push)).await;
+    let served = homelab::serve::run(args.addr, app(store.clone(), push.clone())).await;
+    // After the last request has been answered, so nothing it saved is lost
+    // to the half-second the background save waits for.
+    store.flush();
+    push.flush();
     // Once the server has drained, so the last batch of spans is delivered.
     tracing.shutdown().await;
     served
@@ -61,7 +80,7 @@ fn app(store: plans::Store, push: push::Push) -> Router {
     let notifications = Router::new()
         .route("/api/push/key", get(push::key))
         .route("/api/push", put(push::subscribe).delete(push::unsubscribe))
-        .with_state(push);
+        .with_state(push.clone());
     let api = Router::new()
         .route("/api/lifters", get(plans::list))
         .route(
@@ -76,7 +95,7 @@ fn app(store: plans::Store, push: push::Push) -> Router {
         .layer(DefaultBodyLimit::max(plans::MAX_BODY_BYTES))
         .layer(axum::middleware::map_response(no_store))
         .layer(axum::middleware::map_response_with_state(
-            store.clone(),
+            (store.clone(), push),
             with_boot,
         ));
     homelab::http::instrument(
@@ -115,13 +134,20 @@ async fn no_store(mut res: Response) -> Response {
     res
 }
 
-/// Which run of the server answered; see plans::Store::boot.
+/// Which set of plans answered (see plans::Store::boot), and which push key
+/// subscriptions must be made against. Pages compare both with what they last
+/// saw: a new boot means the server lost its plans and the page should put its
+/// copy back; a new push key means its subscription is dead and it should
+/// subscribe again.
 async fn with_boot(
-    axum::extract::State(store): axum::extract::State<plans::Store>,
+    axum::extract::State((store, push)): axum::extract::State<(plans::Store, push::Push)>,
     mut res: Response,
 ) -> Response {
     if let Ok(v) = HeaderValue::from_str(store.boot()) {
         res.headers_mut().insert("x-warmups-boot", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(push.key_id()) {
+        res.headers_mut().insert("x-warmups-push", v);
     }
     res
 }

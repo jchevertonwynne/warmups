@@ -7,9 +7,13 @@
 //! The plan is read fresh on every tick, so a coach shifting the ETA on another
 //! device moves the notifications with it.
 //!
-//! Subscriptions live in memory like the plans. The VAPID key is generated at
-//! start-up and never stored, so a restart also invalidates every
-//! subscription; the page notices the new boot ID and subscribes again.
+//! With --data-dir, the subscriptions and the VAPID key that every one of them
+//! was made with are kept in push.json, so a phone stays subscribed through a
+//! restart or a deploy. Without a data directory the key is new on each start
+//! and every subscription dies with the process; pages notice the key has
+//! changed (the X-Warmups-Push header) and subscribe again. push.json is kept
+//! out of the backups: it holds a private key and the browsers' push
+//! credentials, and losing it costs only a re-subscribe.
 //!
 //! The protocol pieces are written out here rather than taken from a web push
 //! crate, which would pull in OpenSSL - the one thing the static musl image is
@@ -25,7 +29,7 @@
 //! that this is an open relay into the cluster's network.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -42,9 +46,10 @@ use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use p256::{PublicKey, SecretKey};
 use rand_core::{OsRng, RngCore as _};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2_push::Sha256;
 
+use crate::disk::{self, Saver};
 use crate::plans::{self, Kind, Lift, Plan, Store};
 
 pub const MAX_SUBSCRIPTIONS: usize = 500;
@@ -102,12 +107,24 @@ pub struct Vapid {
 
 impl Vapid {
     pub fn generate() -> Self {
-        let key = SigningKey::random(&mut OsRng);
+        Self::from_key(SigningKey::random(&mut OsRng))
+    }
+
+    fn from_key(key: SigningKey) -> Self {
         let point = key.verifying_key().to_encoded_point(false);
         Vapid {
             public: B64.encode(point.as_bytes()),
             key,
         }
+    }
+
+    fn private_b64(&self) -> String {
+        B64.encode(self.key.to_bytes())
+    }
+
+    fn from_private_b64(b64: &str) -> Option<Self> {
+        let bytes = B64.decode(b64).ok()?;
+        SigningKey::from_slice(&bytes).ok().map(Self::from_key)
     }
 
     pub fn public(&self) -> &str {
@@ -135,7 +152,7 @@ impl Vapid {
 }
 
 /// The browser's half of a subscription, as `PushSubscription.toJSON()` gives it.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Keys {
     pub p256dh: String,
     pub auth: String,
@@ -332,6 +349,8 @@ pub fn schedule(name: &str, lift: Lift, plan: &Plan, now_ms: i64, tz_offset_min:
 // ------------------------------------------------------------ subscriptions
 
 struct Subscription {
+    /// As the browser gave them, for push.json; `receiver` is parsed from them.
+    keys: Keys,
     receiver: Receiver,
     origin: String,
     lifter: String,
@@ -347,6 +366,26 @@ pub struct Push {
     plans: Store,
     subs: Arc<Mutex<BTreeMap<String, Subscription>>>,
     http: reqwest::Client,
+    saver: Arc<OnceLock<Saver>>,
+}
+
+/// push.json.
+#[derive(Serialize, Deserialize)]
+struct File {
+    version: u32,
+    /// The VAPID private key, base64url. Every subscription below was made
+    /// against its public half, so the two only make sense together.
+    vapid_key: String,
+    subscriptions: Vec<SubFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SubFile {
+    endpoint: String,
+    keys: Keys,
+    lifter: String,
+    lift: Lift,
+    tz_offset_min: i32,
 }
 
 /// A notification ready to send.
@@ -358,15 +397,104 @@ pub struct Outgoing {
 
 impl Push {
     pub fn new(plans: Store) -> Self {
+        Self::with_key(plans, Vapid::generate())
+    }
+
+    fn with_key(plans: Store, vapid: Vapid) -> Self {
         Push {
-            vapid: Arc::new(Vapid::generate()),
+            vapid: Arc::new(vapid),
             plans,
             subs: Arc::default(),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
                 .expect("an HTTPS client with compiled-in roots always builds"),
+            saver: Arc::default(),
         }
+    }
+
+    /// Loads push.json from `path` (or starts with a new key and no
+    /// subscriptions) and keeps it up to date from then on.
+    pub fn open(plans: Store, path: &std::path::Path) -> anyhow::Result<Self> {
+        let push = match disk::read::<File>(path)? {
+            Some(file) => {
+                let vapid = Vapid::from_private_b64(&file.vapid_key)
+                    .ok_or_else(|| anyhow::anyhow!("{}: bad vapid_key", path.display()))?;
+                let push = Self::with_key(plans, vapid);
+                let now = now_ms();
+                let mut subs = push.subs();
+                for s in file.subscriptions {
+                    let (Some(origin), Some(receiver)) =
+                        (endpoint_origin(&s.endpoint), Receiver::parse(&s.keys))
+                    else {
+                        continue;
+                    };
+                    // Anything that fell due while the server was down is
+                    // past sending; start from now.
+                    subs.insert(
+                        s.endpoint,
+                        Subscription {
+                            keys: s.keys,
+                            receiver,
+                            origin,
+                            lifter: s.lifter,
+                            lift: s.lift,
+                            tz_offset_min: s.tz_offset_min,
+                            checked_ms: now,
+                        },
+                    );
+                }
+                tracing::info!(subscriptions = subs.len(), "loaded push subscriptions");
+                drop(subs);
+                push
+            }
+            None => Self::new(plans),
+        };
+        let snap = push.clone();
+        let saver = Saver::start(path.to_path_buf(), "push subscriptions", move || {
+            snap.snapshot()
+        })?;
+        let _ = push.saver.set(saver);
+        Ok(push)
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        let file = File {
+            version: 1,
+            vapid_key: self.vapid.private_b64(),
+            subscriptions: self
+                .subs()
+                .iter()
+                .map(|(endpoint, s)| SubFile {
+                    endpoint: endpoint.clone(),
+                    keys: s.keys.clone(),
+                    lifter: s.lifter.clone(),
+                    lift: s.lift,
+                    tz_offset_min: s.tz_offset_min,
+                })
+                .collect(),
+        };
+        serde_json::to_vec_pretty(&file).expect("subscriptions always serialize")
+    }
+
+    fn changed(&self) {
+        if let Some(s) = self.saver.get() {
+            s.changed();
+        }
+    }
+
+    pub fn flush(&self) {
+        if let Some(s) = self.saver.get()
+            && let Err(e) = s.save_now()
+        {
+            tracing::error!(error = %e, "could not save push subscriptions on shutdown");
+        }
+    }
+
+    /// Short and stable: what the page compares to know whether its
+    /// subscription was made against this server's current key.
+    pub fn key_id(&self) -> &str {
+        &self.vapid.public()[..16]
     }
 
     fn subs(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Subscription>> {
@@ -433,6 +561,7 @@ impl Push {
             Ok(r) if r.status() == StatusCode::NOT_FOUND || r.status() == StatusCode::GONE => {
                 tracing::info!(status = %r.status(), "push subscription gone; dropping it");
                 self.subs().remove(&msg.endpoint);
+                self.changed();
             }
             Ok(r) => tracing::warn!(status = %r.status(), "push refused"),
             Err(e) => tracing::warn!(error = %e, "push failed"),
@@ -528,6 +657,7 @@ pub async fn subscribe(State(push): State<Push>, Json(req): Json<Subscribe>) -> 
             return bad(StatusCode::INSUFFICIENT_STORAGE, "too many subscriptions");
         }
         let sub = Subscription {
+            keys: req.subscription.keys,
             receiver,
             origin,
             lifter: key,
@@ -546,6 +676,7 @@ pub async fn subscribe(State(push): State<Push>, Json(req): Json<Subscribe>) -> 
         subs.insert(endpoint, sub);
         hello
     };
+    push.changed();
     if let Some(hello) = hello {
         let p = push.clone();
         tokio::spawn(async move { p.send(hello).await });
@@ -559,7 +690,9 @@ pub struct Unsubscribe {
 }
 
 pub async fn unsubscribe(State(push): State<Push>, Json(req): Json<Unsubscribe>) -> Response {
-    push.subs().remove(&req.endpoint);
+    if push.subs().remove(&req.endpoint).is_some() {
+        push.changed();
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -736,6 +869,7 @@ mod tests {
             endpoint.into(),
             Subscription {
                 receiver: Receiver::parse(&keys).unwrap(),
+                keys,
                 origin: "https://fcm.googleapis.com".into(),
                 lifter: "sam".into(),
                 lift: Lift::Squat,
@@ -815,6 +949,29 @@ mod tests {
         let sub = &subs["https://fcm.googleapis.com/fcm/send/x"];
         assert_eq!(sub.lift, Lift::Bench);
         assert_eq!(sub.checked_ms, 42, "kept, not reset to {first}");
+    }
+
+    #[tokio::test]
+    async fn subscriptions_and_their_key_survive_a_restart() {
+        let dir = crate::disk::temp_dir("push");
+        let path = dir.join("push.json");
+        let first = Push::open(Store::default(), &path).unwrap();
+        subscribe_sam(&first, "https://fcm.googleapis.com/a", 0);
+        first.flush();
+        let key = first.vapid.public().to_string();
+
+        let again = Push::open(Store::default(), &path).unwrap();
+        assert_eq!(
+            again.vapid.public(),
+            key,
+            "same key: subscriptions still valid"
+        );
+        assert_eq!(again.key_id(), first.key_id());
+        let subs = again.subs();
+        let sub = &subs["https://fcm.googleapis.com/a"];
+        assert_eq!((sub.lifter.as_str(), sub.lift), ("sam", Lift::Squat));
+        // What fell due while it was down is not sent late.
+        assert!(sub.checked_ms > 0);
     }
 
     #[test]

@@ -38,21 +38,37 @@ platform, tells you when to start, and counts down to each next thing.
 
 ### Where the plans live
 
-In the server's memory only — no disk, no database — so the app is still
-stateless to the cluster: no volume and nothing for the backup job. A restart
-or a deploy forgets every plan. Each page keeps a copy of the plans it has
-opened in `localStorage` and puts back any the server has lost, so the phone
-you used at the meet has your plans even across a redeploy.
+In memory, saved to JSON files under `--data-dir` (`src/disk.rs`), so they
+survive restarts and deploys:
 
-To tell "the server restarted" from "someone deleted this lifter", every API
-response carries an `X-Warmups-Boot` header that changes on each start. A page
-only restores a missing lifter when the boot ID has changed since it last saw
-them, so a phone left open on a deleted lifter doesn't bring them back.
+- `plans.json` — every lifter and plan. Rewritten whole a moment after each
+  change (coalesced, written to a temp file and renamed, so it is never half
+  written) and once more on shutdown. The backup job copies it nightly.
+- `push.json` — the VAPID key and the phones subscribed to notifications. Not
+  backed up: it is useless without the phones, and they re-subscribe on their
+  own (below) if it is lost.
+
+A file that exists but can't be parsed stops the server from starting, rather
+than starting empty and overwriting it on the first save. Without
+`--data-dir` (as `cargo run` does) everything is kept in memory only and a
+restart forgets it.
+
+Each page also keeps a copy of the plans it has opened in `localStorage` and
+puts back any the server has lost, so if the data ever is lost the phone you
+used at the meet still has your plans.
+
+To tell "the server lost its data" from "someone deleted this lifter", every
+API response carries an `X-Warmups-Boot` header: an ID for the data set, saved
+in `plans.json`, so it only changes when the server starts without that file.
+A page only restores a missing lifter when the boot ID has changed since it
+last saw them, so a phone left open on a deleted lifter doesn't bring them
+back.
 
 Because the site is public, everything the server holds is capped
 (`src/plans.rs`): 200 lifters, 40-character names, 40 items per plan, 16 KB
 request bodies, and plans are typed and validated rather than stored as given.
-The worst a stranger can do is fill the table, which a restart empties.
+The worst a stranger can do is fill the table, and deleting lifters empties
+it.
 
 ### Notifications
 
@@ -65,10 +81,10 @@ dropped rather than sent.
 
 The protocol is implemented directly (VAPID, RFC 8292; aes128gcm payload
 encryption, RFC 8291) with pure-Rust crypto, so the static image still needs no
-OpenSSL. The VAPID key is generated at start-up, so a restart drops every
-subscription along with the plans; pages re-subscribe when they see the new
-boot ID, which means a phone locked through a deploy gets no more reminders
-until it's opened again.
+OpenSSL. The VAPID key and the subscriptions are kept in `push.json`, so a
+phone locked through a deploy keeps getting reminders. If that file is lost the
+key changes; responses carry its ID in `X-Warmups-Push`, and a page that sees
+it change re-subscribes the next time it's open.
 
 Because anyone can subscribe, the server only ever POSTs to the browsers' push
 services (FCM, Mozilla, Apple, WNS), never to an arbitrary URL, and keeps at
