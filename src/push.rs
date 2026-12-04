@@ -490,11 +490,16 @@ pub struct Subscribe {
     pub lift: String,
     /// Minutes east of UTC: -Date.getTimezoneOffset().
     pub tz_offset: i32,
+    /// Send a test notification now. Only when the lifter ticks the box: the
+    /// page also re-subscribes every time the lift or lifter changes, and a
+    /// test notification on each of those is noise.
+    #[serde(default)]
+    pub hello: bool,
 }
 
 /// Points this device's notifications at one lifter and lift, replacing
-/// whatever it was following before, and sends one straight away so the
-/// lifter knows they work.
+/// whatever it was following before, and with `hello` sends one straight
+/// away so the lifter knows they work.
 pub async fn subscribe(State(push): State<Push>, Json(req): Json<Subscribe>) -> Response {
     let Some(origin) = endpoint_origin(&req.subscription.endpoint) else {
         return bad(StatusCode::UNPROCESSABLE_ENTITY, "not a known push service");
@@ -517,6 +522,8 @@ pub async fn subscribe(State(push): State<Push>, Json(req): Json<Subscribe>) -> 
     let endpoint = req.subscription.endpoint;
     let hello = {
         let mut subs = push.subs();
+        // Re-pointing an existing subscription keeps its clock, so nothing
+        // due in the moment of the switch is skipped or sent twice.
         if !subs.contains_key(&endpoint) && subs.len() >= MAX_SUBSCRIPTIONS {
             return bad(StatusCode::INSUFFICIENT_STORAGE, "too many subscriptions");
         }
@@ -526,19 +533,23 @@ pub async fn subscribe(State(push): State<Push>, Json(req): Json<Subscribe>) -> 
             lifter: key,
             lift,
             tz_offset_min: req.tz_offset,
-            checked_ms: now_ms(),
+            checked_ms: subs.get(&endpoint).map_or_else(now_ms, |s| s.checked_ms),
         };
-        let hello = Push::payload(
-            &sub,
-            &endpoint,
-            &format!("Notifications on for {display}"),
-            &format!("You'll get one when each {} warm-up is due.", lift.name()),
-        );
+        let hello = req.hello.then(|| {
+            Push::payload(
+                &sub,
+                &endpoint,
+                &format!("Notifications on for {display}"),
+                &format!("You'll get one when each {} warm-up is due.", lift.name()),
+            )
+        });
         subs.insert(endpoint, sub);
         hello
     };
-    let p = push.clone();
-    tokio::spawn(async move { p.send(hello).await });
+    if let Some(hello) = hello {
+        let p = push.clone();
+        tokio::spawn(async move { p.send(hello).await });
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -769,6 +780,41 @@ mod tests {
         // Far too late is dropped, not sent.
         subscribe_sam(&push, "https://fcm.googleapis.com/b", NINE_UTC);
         assert_eq!(push.due(at(9, 41)).len(), 1); // only 60 kg; Bands is stale
+    }
+
+    #[tokio::test]
+    async fn switching_lift_repoints_without_resetting_the_clock() {
+        let store = Store::default();
+        let push = Push::new(store);
+        let browser = SecretKey::random(&mut OsRng);
+        let req = |lift: &str| Subscribe {
+            subscription: BrowserSubscription {
+                endpoint: "https://fcm.googleapis.com/fcm/send/x".into(),
+                keys: Keys {
+                    p256dh: B64.encode(browser.public_key().to_encoded_point(false).as_bytes()),
+                    auth: B64.encode([2u8; 16]),
+                },
+            },
+            lifter: "Dan".into(),
+            lift: lift.into(),
+            tz_offset: 0,
+            // false, so no test notification is attempted from a unit test.
+            hello: false,
+        };
+        let r = subscribe(State(push.clone()), Json(req("squat"))).await;
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        let first = push.subs()["https://fcm.googleapis.com/fcm/send/x"].checked_ms;
+        push.subs()
+            .get_mut("https://fcm.googleapis.com/fcm/send/x")
+            .unwrap()
+            .checked_ms = 42;
+        let r = subscribe(State(push.clone()), Json(req("bench"))).await;
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        let subs = push.subs();
+        assert_eq!(subs.len(), 1);
+        let sub = &subs["https://fcm.googleapis.com/fcm/send/x"];
+        assert_eq!(sub.lift, Lift::Bench);
+        assert_eq!(sub.checked_ms, 42, "kept, not reset to {first}");
     }
 
     #[test]

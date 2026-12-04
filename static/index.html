@@ -62,7 +62,7 @@
     </section>
 
     <details class="card plates" id="plates">
-      <summary><h2>Plate calculator</h2></summary>
+      <summary><h2>Plates per side</h2></summary>
       <div class="row plate-options">
         <label class="field inline" id="bar-field">
           <span>Bar</span>
@@ -81,7 +81,7 @@
       <ul class="plate-list" id="plate-list"></ul>
       <label class="field plate-any">
         <span>Any other weight</span>
-        <input type="number" id="plate-target" min="0" step="0.5" inputmode="decimal" placeholder="e.g. 142.5">
+        <input type="number" id="plate-target" min="0" step="2.5" inputmode="decimal" placeholder="e.g. 142.5">
       </label>
       <p class="plate-result" id="plate-result"></p>
     </details>
@@ -150,18 +150,25 @@
         </select>
       </div>
       <div class="attempt-fields exact-fields">
-        <input class="a-weight" type="number" min="0" step="0.5" inputmode="decimal" placeholder="Weight" aria-label="Weight">
+        <input class="a-weight" type="number" min="0" step="2.5" inputmode="decimal" placeholder="Weight" aria-label="Weight">
         <span class="unit-label">kg</span>
       </div>
       <div class="attempt-fields range-fields">
-        <input class="a-low" type="number" min="0" step="0.5" inputmode="decimal" placeholder="Low" aria-label="Low end of range">
-        <span class="times">–</span>
-        <input class="a-high" type="number" min="0" step="0.5" inputmode="decimal" placeholder="High" aria-label="High end of range">
-        <span class="unit-label">kg</span>
-        <label class="default">
-          <span>default</span>
-          <input class="a-weight" type="number" min="0" step="0.5" inputmode="decimal" placeholder="—" aria-label="Default weight">
+        <label class="range-part">
+          <input class="a-low" type="number" min="0" step="2.5" inputmode="decimal" aria-label="Low end of range">
+          <span>low</span>
         </label>
+        <span class="times">≤</span>
+        <label class="range-part default">
+          <input class="a-weight" type="number" min="0" step="2.5" inputmode="decimal" aria-label="Default weight">
+          <span>default</span>
+        </label>
+        <span class="times">≤</span>
+        <label class="range-part">
+          <input class="a-high" type="number" min="0" step="2.5" inputmode="decimal" aria-label="High end of range">
+          <span>high</span>
+        </label>
+        <span class="unit-label">kg</span>
       </div>
       <p class="attempt-error" aria-live="polite"></p>
     </li>
@@ -175,7 +182,7 @@
           <option value="other">Other</option>
         </select>
         <span class="weight-fields">
-          <input class="weight" type="number" min="0" step="0.5" inputmode="decimal" placeholder="Weight" aria-label="Weight">
+          <input class="weight" type="number" min="0" step="2.5" inputmode="decimal" placeholder="Weight" aria-label="Weight">
           <span class="unit-label">kg</span>
           <span class="times">×</span>
           <input class="reps" type="number" min="1" step="1" inputmode="numeric" placeholder="Reps" aria-label="Reps">

@@ -692,8 +692,10 @@ function findItem(el) {
 // -------------------------------------------------------- plate calculator
 
 // Competition plates, heaviest first, in kg. Every bar's worth of them is
-// assumed to be on hand, as it is in a warm-up room.
-const PLATES = [25, 20, 15, 10, 5, 2.5, 1.25, 0.5, 0.25];
+// assumed to be on hand, as it is in a warm-up room. Lifts are always taken
+// in multiples of 2.5 kg, so 1.25 a side is the smallest plate ever needed;
+// anything finer shows as "short" with the nearest loadable weight.
+const PLATES = [25, 20, 15, 10, 5, 2.5, 1.25];
 const POWER_BAR = 20;
 const COLLAR = 2.5; // each; a pair is 5 kg
 const PLATES_KEY = "warmups.plates.v1"; // { squat: { bar, collars }, ..., open }
@@ -716,20 +718,50 @@ function savePlateSettings(lift, change) {
 function loadBar(total, bar, collars) {
   const fixed = bar + (collars ? 2 * COLLAR : 0);
   if (total < fixed - 1e-9) return { error: `less than the bar${collars ? " and collars" : ""} (${fixed} kg)` };
-  let left = Math.round(((total - fixed) / 2) * 100) / 100;
+  // In grams, as integers: rounding kg to two places turned a 0.125 kg
+  // remainder into 0.13 and reported "0.26 kg short" for a 0.25 gap.
+  let left = Math.round(((total - fixed) * 1000) / 2);
   const side = [];
   for (const p of PLATES) {
-    while (left >= p - 1e-9) {
+    const g = Math.round(p * 1000);
+    while (left >= g) {
       side.push(p);
-      left = Math.round((left - p) * 100) / 100;
+      left -= g;
     }
   }
-  return { side, short: left > 1e-9 ? left * 2 : 0 };
+  return { side, short: (left * 2) / 1000 };
+}
+
+// One side of the bar as coloured squares, inside to outside, then the collar.
+function plateChips(side, collars) {
+  const wrap = document.createElement("span");
+  wrap.className = "load";
+  if (!side.length) {
+    const e = document.createElement("span");
+    e.className = "empty";
+    e.textContent = "Empty bar";
+    wrap.append(e);
+  }
+  for (const p of side) {
+    const chip = document.createElement("span");
+    const cls = p >= 2.5 ? `p${String(p).replace(".", "_")}` : "small";
+    chip.className = `plate ${cls}`;
+    chip.textContent = String(p);
+    wrap.append(chip);
+  }
+  if (collars) {
+    const c = document.createElement("span");
+    c.className = "plate collar";
+    c.textContent = "c";
+    c.title = "2.5 kg collar";
+    wrap.append(c);
+  }
+  return wrap;
 }
 
 function describeLoad(total, bar, collars) {
   const r = loadBar(total, bar, collars);
-  if (r.error) return { text: "", note: r.error };
+  if (r.error) return { text: "", note: r.error, side: null };
   const parts = [];
   for (const p of r.side) {
     const last = parts[parts.length - 1];
@@ -739,7 +771,16 @@ function describeLoad(total, bar, collars) {
   const text = parts.length ? parts.map(({ p, n }) => (n > 1 ? `${n}×${p}` : `${p}`)).join(" + ") + " a side" : "Empty bar";
   const extras = [];
   if (r.short) extras.push(`${+r.short.toFixed(2)} kg short — nearest is ${+(total - r.short).toFixed(2)} kg`);
-  return { text, note: extras.join(" · ") };
+  return { text, note: extras.join(" · "), side: r.side };
+}
+
+// The squares, with the plain-text version for screen readers.
+function loadView(d, collars) {
+  if (!d.side) return document.createTextNode("");
+  const chips = plateChips(d.side, collars);
+  chips.setAttribute("role", "img");
+  chips.setAttribute("aria-label", d.text + (collars ? ", with collars" : ""));
+  return chips;
 }
 
 function renderPlates() {
@@ -777,7 +818,7 @@ function renderPlates() {
       const how = document.createElement("span");
       const side = document.createElement("span");
       side.className = "side";
-      side.textContent = d.text;
+      side.append(loadView(d, collars));
       how.append(side);
       if (d.note) {
         const note = document.createElement("div");
@@ -794,7 +835,7 @@ function renderPlates() {
   out.replaceChildren();
   if (target !== null && !lb) {
     const d = describeLoad(target, bar, collars);
-    out.append(d.text);
+    out.append(loadView(d, collars));
     if (d.note) {
       const note = document.createElement("div");
       note.className = "note";
@@ -897,6 +938,9 @@ async function notifyOn({ ask }) {
       lifter: current.name,
       lift: current.lift,
       tzOffset: -new Date().getTimezoneOffset(),
+      // A test notification only when the box is ticked, not on every
+      // switch of lifter or lift.
+      hello: ask,
     });
     writeJSON(NOTIFY_KEY, { on: true, boot: serverBoot });
     renderNotify();
