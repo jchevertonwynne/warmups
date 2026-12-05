@@ -44,7 +44,7 @@
 
     <section class="card empty" id="empty">
       <p>Add yourself with <strong>+ New</strong>, or pick your name if it's already there. Each lifter gets a separate warm-up plan for squat, bench and deadlift.</p>
-      <p class="hint">There's no login: anyone with this link can see and edit any lifter. Plans live in the server's memory, so a restart forgets them — this phone keeps a copy and puts it back.</p>
+      <p class="hint">There's no login: anyone with this link can see and edit any lifter. This phone also keeps a copy of the plans it opens.</p>
     </section>
 
     <div id="plan" hidden>
@@ -53,6 +53,7 @@
       <div class="now-what" id="now-what">&nbsp;</div>
       <div class="now-countdown" id="now-countdown">&nbsp;</div>
       <div class="now-sub" id="now-sub">&nbsp;</div>
+      <div class="now-cue" id="now-cue" hidden></div>
     </section>
 
     <section class="card">
@@ -96,6 +97,10 @@
         <label class="field">
           <span>Minutes between warm-ups</span>
           <input type="number" id="gap" min="0.5" step="0.5" inputmode="decimal">
+        </label>
+        <label class="field">
+          <span>Caffeine, minutes before</span>
+          <input type="number" id="caffeine" min="1" max="240" step="5" inputmode="numeric" placeholder="None">
         </label>
       </div>
       <div class="shift">

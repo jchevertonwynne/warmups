@@ -12,6 +12,10 @@ platform, tells you when to start, and counts down to each next thing.
 - **Attempts.** Opener, second and third for each lift: an exact weight, or a
   range with the weight you'll take by default. The opener shows on the
   platform row and in the platform notification.
+- **Caffeine.** Optionally, minutes before the first attempt to take caffeine
+  (say 45). It's listed in the schedule in time order, counted down on the Now
+  card, and sent as its own notification; it never takes the place of the
+  warm-up that's in progress.
 - **Plate calculator.** A drop-down that lists the plates a side for every
   warm-up and attempt, plus any weight you type. Squats can use a power bar
   (20 kg) or a squat bar (25 kg); bench and deadlift use the power bar. 2.5 kg

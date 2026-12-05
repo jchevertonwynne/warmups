@@ -30,7 +30,7 @@ const DEFAULT_GAP = 10;
 // A new plan has a platform time and a gap but no warm-ups: anything filled in
 // for the lifter would only be something to edit or delete first.
 function blankPlan(unit = "kg") {
-  return { eta: roundedEta(), gap: String(DEFAULT_GAP), unit, items: [], attempts: blankAttempts() };
+  return { eta: roundedEta(), gap: String(DEFAULT_GAP), unit, items: [], attempts: blankAttempts(), caffeine: "" };
 }
 
 // --------------------------------------------------------------- attempts
@@ -112,6 +112,7 @@ function fromWire(p) {
       const range = a.low !== null && a.low !== undefined && a.high !== null && a.high !== undefined;
       return { mode: range ? "range" : "exact", weight: str(a.weight), low: str(a.low), high: str(a.high) };
     }),
+    caffeine: str(p.caffeine),
   };
 }
 
@@ -138,6 +139,7 @@ function toWire(p) {
       };
     }),
     attempts: (p.attempts || blankAttempts()).map(attemptToWire),
+    caffeine: caffeineMinutes(p),
   };
 }
 
@@ -206,6 +208,7 @@ function takeLegacy() {
     unit: old.unit === "lb" ? "lb" : "kg",
     items: old.items.map((i) => withId({ ...i, weight: str(i.kg), reps: str(i.reps), gap: str(i.gap) })),
     attempts: blankAttempts(),
+    caffeine: "",
   };
 }
 
@@ -288,8 +291,10 @@ function countdown(ms) {
   const sec = total % 60;
   return h > 0 ? `${h}:${pad(m)}:${pad(sec)}` : `${m}:${pad(sec)}`;
 }
+// Whole minutes left, never rounded up: "in 4 min" while the countdown reads
+// 4:59, as a clock would.
 function minutes(ms) {
-  const m = Math.round(ms / MINUTE);
+  const m = Math.floor(Math.max(0, Math.ceil(ms / 1000)) / 60);
   if (m < 60) return `${m} min`;
   return `${Math.floor(m / 60)} h ${pad(m % 60)} min`;
 }
@@ -517,6 +522,7 @@ function renderLifters() {
 function renderPlan() {
   $("eta").value = plan.eta;
   $("gap").value = plan.gap;
+  $("caffeine").value = plan.caffeine ?? "";
   $("unit").value = plan.unit;
   renderLifters();
   renderItems();
@@ -641,12 +647,27 @@ function renderSchedule() {
     if (e.start.getTime() <= t) cur = i;
   });
 
-  entries.forEach((e, i) => {
+  // Caffeine is a cue alongside the warm-ups, not a step in them: it is
+  // listed in time order but never becomes "now" or "next".
+  const caffeine = caffeineAt(plan, sched.platform);
+  const rows = entries.map((e, i) => ({ ...e, i }));
+  if (caffeine) {
+    const at = rows.findIndex((r) => r.start > caffeine);
+    rows.splice(at === -1 ? rows.length : at, 0, { what: "☕ Caffeine", start: caffeine, cue: true });
+  }
+
+  rows.forEach((e) => {
+    const i = e.cue ? null : e.i;
     const li = document.createElement("li");
     if (e.platform) li.classList.add("platform");
-    if (i < cur) li.classList.add("done");
-    if (i === cur) li.classList.add("current");
-    if (i === cur + 1) li.classList.add("next");
+    if (e.cue) {
+      li.classList.add("cue");
+      if (caffeineNow(caffeine, t)) li.classList.add("current");
+      else if (caffeine.getTime() <= t) li.classList.add("done");
+    }
+    if (!e.cue && i < cur) li.classList.add("done");
+    if (!e.cue && i === cur) li.classList.add("current");
+    if (!e.cue && i === cur + 1) li.classList.add("next");
     const time = document.createElement("span");
     time.className = "time";
     time.textContent = hhmm(e.start);
@@ -656,7 +677,8 @@ function renderSchedule() {
     const rel = document.createElement("span");
     rel.className = "rel";
     const dt = e.start.getTime() - t;
-    rel.textContent = i === cur ? "now" : dt > 0 ? `in ${minutes(dt)}` : "";
+    const now = e.cue ? caffeineNow(caffeine, t) : i === cur;
+    rel.textContent = now ? "now" : dt > 0 ? `in ${minutes(dt)}` : "";
     li.append(time, what, rel);
     ol.append(li);
   });
@@ -677,6 +699,39 @@ function renderSchedule() {
     const next = entries[cur + 1];
     setNow(`${who} — now: ${entries[cur].what}`, `Next: ${next.what}`, countdown(next.start - t), `at ${hhmm(next.start)}`);
   }
+
+  const cue = $("now-cue");
+  if (caffeineNow(caffeine, t)) {
+    cue.textContent = "☕ Take your caffeine now";
+    cue.classList.add("due");
+  } else if (caffeine && caffeine.getTime() > t) {
+    cue.textContent = `☕ Caffeine at ${hhmm(caffeine)} — in ${countdown(caffeine - t)}`;
+    cue.classList.remove("due");
+  } else {
+    cue.textContent = "";
+  }
+  cue.hidden = !cue.textContent;
+}
+
+// ---------------------------------------------------------------- caffeine
+//
+// Minutes before the platform, or blank for none. The server sends the same
+// reminder as a notification (src/push.rs).
+
+const MAX_CAFFEINE = 240;
+// How long the reminder stays up once it is due.
+const CAFFEINE_SHOWN = 5 * MINUTE;
+
+function caffeineMinutes(p) {
+  const n = num(p.caffeine);
+  return n !== null && n <= MAX_CAFFEINE ? n : null;
+}
+function caffeineAt(p, platform) {
+  const m = caffeineMinutes(p);
+  return m === null ? null : new Date(platform.getTime() - m * MINUTE);
+}
+function caffeineNow(at, t) {
+  return !!at && at.getTime() <= t && t - at.getTime() < CAFFEINE_SHOWN;
 }
 
 function setNow(lbl, what, count, sub) {
@@ -1076,6 +1131,10 @@ function init() {
     plan.gap = e.target.value;
     // The per-item placeholders show the default, so they follow it.
     document.querySelectorAll(".item-gap").forEach((g) => (g.placeholder = String(num(plan.gap) ?? DEFAULT_GAP)));
+    edited();
+  });
+  $("caffeine").addEventListener("input", (e) => {
+    plan.caffeine = e.target.value;
     edited();
   });
   $("unit").addEventListener("change", (e) => {

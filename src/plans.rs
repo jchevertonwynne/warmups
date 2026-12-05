@@ -74,7 +74,14 @@ pub struct Plan {
     /// attempts existed has none, and any of the three may be left blank.
     #[serde(default)]
     pub attempts: Vec<Attempt>,
+    /// Minutes before the first attempt to take caffeine, if at all.
+    #[serde(default)]
+    pub caffeine: Option<f64>,
 }
+
+/// Caffeine peaks 30-60 minutes after it is taken; four hours covers anyone
+/// who takes it on arrival.
+pub const MAX_CAFFEINE_MINUTES: f64 = 240.0;
 
 pub const MAX_ATTEMPTS: usize = 3;
 
@@ -154,6 +161,12 @@ impl Plan {
         let minutes = |g: f64| g.is_finite() && g > 0.0 && g <= 180.0;
         if !minutes(self.gap) {
             return Err("gap must be between 0 and 180 minutes");
+        }
+        if self
+            .caffeine
+            .is_some_and(|c| !(c.is_finite() && c > 0.0 && c <= MAX_CAFFEINE_MINUTES))
+        {
+            return Err("caffeine must be between 0 and 240 minutes before the platform");
         }
         if self.attempts.len() > MAX_ATTEMPTS {
             return Err("at most three attempts");
@@ -485,6 +498,19 @@ mod tests {
                 "attempts":[{"weight":157.5,"low":155,"high":160}]}"#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn caffeine_is_optional_and_bounded() {
+        let mut p = plan();
+        assert_eq!(p.caffeine, None, "plans saved before it existed still load");
+        assert!(p.validate().is_ok());
+        p.caffeine = Some(45.0);
+        assert!(p.validate().is_ok());
+        for bad in [0.0, -5.0, 241.0, f64::NAN] {
+            p.caffeine = Some(bad);
+            assert!(p.validate().is_err(), "{bad}");
+        }
     }
 
     #[tokio::test]

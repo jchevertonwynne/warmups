@@ -90,6 +90,11 @@ section { margin-top: 1rem; }
 .schedule li.current .rel { color: var(--accent); font-weight: 700; }
 .schedule li.next .what { font-weight: 600; }
 .schedule li.platform .what { color: var(--go); font-weight: 700; }
+.schedule li.cue .what { font-style: italic; }
+/* On the Now card, so it takes the card's own text colour; a pill when due. */
+.now-cue { margin-top: .6rem; font-weight: 600; }
+.now-cue.due { display: inline-block; padding: .35rem .8rem; border-radius: 999px;
+  background: rgba(0, 0, 0, .78); color: #fff; font-size: 1.15rem; }
 
 .summary { margin: .75rem 0 0; color: var(--muted); }
 .hint { margin: -.25rem 0 .75rem; color: var(--muted); font-size: .9rem; }

@@ -335,6 +335,18 @@ pub fn schedule(name: &str, lift: Lift, plan: &Plan, now_ms: i64, tz_offset_min:
             }
         })
         .unwrap_or_default();
+    if let Some(c) = plan.caffeine {
+        out.push(Due {
+            at_ms: platform - (c * MINUTE_MS as f64).round() as i64,
+            title: format!("{name}: caffeine"),
+            body: format!(
+                "Take it now: {} min before your first {} attempt at {}",
+                amount(c),
+                lift.name(),
+                clock(platform, tz_offset_min)
+            ),
+        });
+    }
     out.push(Due {
         at_ms: platform,
         title: format!("{name}: {attempt}"),
@@ -734,6 +746,7 @@ mod tests {
                 low: Some(147.5),
                 high: Some(152.5),
             }],
+            caffeine: None,
         }
     }
 
@@ -756,6 +769,22 @@ mod tests {
             s[3].body,
             "On the platform now (11:00) — opener 150 kg (147.5–152.5)"
         );
+    }
+
+    #[test]
+    fn caffeine_is_its_own_reminder_before_the_platform() {
+        let mut p = plan("11:00");
+        p.caffeine = Some(45.0);
+        let s = schedule("Sam", Lift::Deadlift, &p, NINE_UTC, 60);
+        let c = s.iter().find(|d| d.title == "Sam: caffeine").unwrap();
+        assert_eq!(clock(c.at_ms, 60), "10:15");
+        assert_eq!(
+            c.body,
+            "Take it now: 45 min before your first deadlift attempt at 11:00"
+        );
+        // The platform is still last, and the warm-ups are unchanged.
+        assert_eq!(s.len(), 5);
+        assert_eq!(s.last().unwrap().title, "Sam: First deadlift attempt");
     }
 
     #[test]
