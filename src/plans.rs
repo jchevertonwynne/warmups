@@ -74,9 +74,14 @@ pub struct Plan {
     /// attempts existed has none, and any of the three may be left blank.
     #[serde(default)]
     pub attempts: Vec<Attempt>,
-    /// Minutes before the first attempt to take caffeine, if at all.
+    /// Minutes before `caffeine_item` (or the first attempt) to take
+    /// caffeine, if at all. 0 means with it.
     #[serde(default)]
     pub caffeine: Option<f64>,
+    /// The warm-up, by index, that caffeine is timed from: 0 is the start of
+    /// warming up. None is the first attempt.
+    #[serde(default)]
+    pub caffeine_item: Option<usize>,
 }
 
 /// Caffeine peaks 30-60 minutes after it is taken; four hours covers anyone
@@ -164,9 +169,12 @@ impl Plan {
         }
         if self
             .caffeine
-            .is_some_and(|c| !(c.is_finite() && c > 0.0 && c <= MAX_CAFFEINE_MINUTES))
+            .is_some_and(|c| !(c.is_finite() && (0.0..=MAX_CAFFEINE_MINUTES).contains(&c)))
         {
-            return Err("caffeine must be between 0 and 240 minutes before the platform");
+            return Err("caffeine must be between 0 and 240 minutes before");
+        }
+        if self.caffeine_item.is_some_and(|i| i >= self.items.len()) {
+            return Err("caffeine is pinned to a warm-up that isn't there");
         }
         if self.attempts.len() > MAX_ATTEMPTS {
             return Err("at most three attempts");
@@ -507,10 +515,17 @@ mod tests {
         assert!(p.validate().is_ok());
         p.caffeine = Some(45.0);
         assert!(p.validate().is_ok());
-        for bad in [0.0, -5.0, 241.0, f64::NAN] {
+        p.caffeine = Some(0.0);
+        assert!(p.validate().is_ok(), "0 is with the warm-up");
+        for bad in [-5.0, 241.0, f64::NAN] {
             p.caffeine = Some(bad);
             assert!(p.validate().is_err(), "{bad}");
         }
+        p.caffeine = Some(10.0);
+        p.caffeine_item = Some(0);
+        assert!(p.validate().is_ok());
+        p.caffeine_item = Some(1);
+        assert!(p.validate().is_err(), "the plan has one warm-up");
     }
 
     #[tokio::test]

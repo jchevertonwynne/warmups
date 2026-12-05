@@ -98,9 +98,15 @@
           <span>Minutes between warm-ups</span>
           <input type="number" id="gap" min="0.5" step="0.5" inputmode="decimal">
         </label>
+      </div>
+      <div class="row caffeine-row">
         <label class="field">
           <span>Caffeine, minutes before</span>
-          <input type="number" id="caffeine" min="1" max="240" step="5" inputmode="numeric" placeholder="None">
+          <input type="number" id="caffeine" min="0" max="240" step="5" inputmode="numeric" placeholder="None">
+        </label>
+        <label class="field">
+          <span>Before</span>
+          <select id="caffeine-pin"></select>
         </label>
       </div>
       <div class="shift">

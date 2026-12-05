@@ -336,15 +336,30 @@ pub fn schedule(name: &str, lift: Lift, plan: &Plan, now_ms: i64, tz_offset_min:
         })
         .unwrap_or_default();
     if let Some(c) = plan.caffeine {
-        out.push(Due {
-            at_ms: platform - (c * MINUTE_MS as f64).round() as i64,
-            title: format!("{name}: caffeine"),
-            body: format!(
-                "Take it now: {} min before your first {} attempt at {}",
+        // Timed from a warm-up if pinned to one that exists, else the platform.
+        let pin = plan.caffeine_item.filter(|&i| i < labels.len());
+        let (anchor, what) = match pin {
+            Some(0) => (starts[0], "you start warming up".to_string()),
+            Some(i) => (starts[i], labels[i].clone()),
+            None => (platform, format!("your first {} attempt", lift.name())),
+        };
+        let body = if c == 0.0 {
+            match pin {
+                Some(0) => format!("Take it now, as you start warming up ({})", labels[0]),
+                Some(_) => format!("Take it now, with {what}"),
+                None => "Take it now, as you go to the platform".to_string(),
+            }
+        } else {
+            format!(
+                "Take it now: {} min before {what} at {}",
                 amount(c),
-                lift.name(),
-                clock(platform, tz_offset_min)
-            ),
+                clock(anchor, tz_offset_min)
+            )
+        };
+        out.push(Due {
+            at_ms: anchor - (c * MINUTE_MS as f64).round() as i64,
+            title: format!("{name}: caffeine"),
+            body,
         });
     }
     out.push(Due {
@@ -747,6 +762,7 @@ mod tests {
                 high: Some(152.5),
             }],
             caffeine: None,
+            caffeine_item: None,
         }
     }
 
@@ -785,6 +801,44 @@ mod tests {
         // The platform is still last, and the warm-ups are unchanged.
         assert_eq!(s.len(), 5);
         assert_eq!(s.last().unwrap().title, "Sam: First deadlift attempt");
+    }
+
+    #[test]
+    fn caffeine_can_be_pinned_to_a_warm_up() {
+        // Warm-ups at 10:25 (Bands), 10:40 (60 kg × 5), 10:50; platform 11:00.
+        let caffeine = |c: f64, item: Option<usize>| {
+            let mut p = plan("11:00");
+            p.caffeine = Some(c);
+            p.caffeine_item = item;
+            let s = schedule("Sam", Lift::Squat, &p, NINE_UTC, 60);
+            let d = s.into_iter().find(|d| d.title == "Sam: caffeine").unwrap();
+            (clock(d.at_ms, 60), d.body)
+        };
+        assert_eq!(
+            caffeine(20.0, Some(0)),
+            (
+                "10:05".into(),
+                "Take it now: 20 min before you start warming up at 10:25".into()
+            )
+        );
+        assert_eq!(
+            caffeine(5.0, Some(1)),
+            (
+                "10:35".into(),
+                "Take it now: 5 min before 60 kg × 5 at 10:40".into()
+            )
+        );
+        assert_eq!(
+            caffeine(0.0, Some(1)),
+            ("10:40".into(), "Take it now, with 60 kg × 5".into())
+        );
+        assert_eq!(
+            caffeine(0.0, Some(0)),
+            (
+                "10:25".into(),
+                "Take it now, as you start warming up (Bands)".into()
+            )
+        );
     }
 
     #[test]

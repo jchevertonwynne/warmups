@@ -30,7 +30,7 @@ const DEFAULT_GAP = 10;
 // A new plan has a platform time and a gap but no warm-ups: anything filled in
 // for the lifter would only be something to edit or delete first.
 function blankPlan(unit = "kg") {
-  return { eta: roundedEta(), gap: String(DEFAULT_GAP), unit, items: [], attempts: blankAttempts(), caffeine: "" };
+  return { eta: roundedEta(), gap: String(DEFAULT_GAP), unit, items: [], attempts: blankAttempts(), caffeine: "", caffeinePin: "" };
 }
 
 // --------------------------------------------------------------- attempts
@@ -93,19 +93,22 @@ function withId(item) {
 const str = (v) => (v === null || v === undefined ? "" : String(v));
 
 function fromWire(p) {
+  const items = (p.items || []).map((i) =>
+    withId({
+      kind: i.kind === "other" ? "other" : "weight",
+      weight: str(i.weight),
+      reps: str(i.reps),
+      text: i.text || "",
+      gap: str(i.gap),
+    }),
+  );
+  const pinned = Number.isInteger(p.caffeine_item) ? items[p.caffeine_item] : null;
   return {
     eta: p.eta,
     gap: str(p.gap),
     unit: p.unit === "lb" ? "lb" : "kg",
-    items: (p.items || []).map((i) =>
-      withId({
-        kind: i.kind === "other" ? "other" : "weight",
-        weight: str(i.weight),
-        reps: str(i.reps),
-        text: i.text || "",
-        gap: str(i.gap),
-      }),
-    ),
+    items,
+    caffeinePin: pinned ? pinned.id : "",
     attempts: blankAttempts().map((blank, i) => {
       const a = (p.attempts || [])[i];
       if (!a) return blank;
@@ -140,6 +143,7 @@ function toWire(p) {
     }),
     attempts: (p.attempts || blankAttempts()).map(attemptToWire),
     caffeine: caffeineMinutes(p),
+    caffeine_item: pinIndex(p) !== null && pinIndex(p) < 40 ? pinIndex(p) : null,
   };
 }
 
@@ -209,6 +213,7 @@ function takeLegacy() {
     items: old.items.map((i) => withId({ ...i, weight: str(i.kg), reps: str(i.reps), gap: str(i.gap) })),
     attempts: blankAttempts(),
     caffeine: "",
+    caffeinePin: "",
   };
 }
 
@@ -334,6 +339,7 @@ function edited() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, SAVE_DELAY_MS);
   setSync("Saving…");
+  renderCaffeinePin();
   renderSchedule();
   renderPlates();
 }
@@ -523,6 +529,7 @@ function renderPlan() {
   $("eta").value = plan.eta;
   $("gap").value = plan.gap;
   $("caffeine").value = plan.caffeine ?? "";
+  renderCaffeinePin();
   $("unit").value = plan.unit;
   renderLifters();
   renderItems();
@@ -649,10 +656,10 @@ function renderSchedule() {
 
   // Caffeine is a cue alongside the warm-ups, not a step in them: it is
   // listed in time order but never becomes "now" or "next".
-  const caffeine = caffeineAt(plan, sched.platform);
+  const caffeine = caffeineAt(plan, sched);
   const rows = entries.map((e, i) => ({ ...e, i }));
   if (caffeine) {
-    const at = rows.findIndex((r) => r.start > caffeine);
+    const at = rows.findIndex((r) => r.start >= caffeine);
     rows.splice(at === -1 ? rows.length : at, 0, { what: "☕ Caffeine", start: caffeine, cue: true });
   }
 
@@ -715,20 +722,44 @@ function renderSchedule() {
 
 // ---------------------------------------------------------------- caffeine
 //
-// Minutes before the platform, or blank for none. The server sends the same
-// reminder as a notification (src/push.rs).
+// Minutes before the first attempt, or before a warm-up it is pinned to (the
+// first warm-up is the start of warming up); blank for none, 0 for "with it".
+// The page pins by item ID so the pin follows a warm-up that is moved; the
+// server stores its index. The server sends the same reminder as a
+// notification (src/push.rs).
 
 const MAX_CAFFEINE = 240;
 // How long the reminder stays up once it is due.
 const CAFFEINE_SHOWN = 5 * MINUTE;
 
 function caffeineMinutes(p) {
-  const n = num(p.caffeine);
-  return n !== null && n <= MAX_CAFFEINE ? n : null;
+  if (String(p.caffeine ?? "").trim() === "") return null;
+  const n = Number(p.caffeine);
+  return Number.isFinite(n) && n >= 0 && n <= MAX_CAFFEINE ? n : null;
 }
-function caffeineAt(p, platform) {
+function pinIndex(p) {
+  const i = p.caffeinePin === "" || p.caffeinePin === undefined ? -1 : p.items.findIndex((it) => it.id === p.caffeinePin);
+  return i === -1 ? null : i;
+}
+function caffeineAt(p, sched) {
   const m = caffeineMinutes(p);
-  return m === null ? null : new Date(platform.getTime() - m * MINUTE);
+  if (m === null) return null;
+  const i = pinIndex(p);
+  const anchor = i === null ? sched.platform : sched.rows[i].start;
+  return new Date(anchor.getTime() - m * MINUTE);
+}
+// The "before" choices follow the warm-ups as they are added, edited, moved
+// and deleted; a pin to a deleted warm-up falls back to the first attempt.
+function renderCaffeinePin() {
+  const sel = $("caffeine-pin");
+  if (pinIndex(plan) === null) plan.caffeinePin = "";
+  const opts = [["", "First attempt"]];
+  plan.items.forEach((it, i) => opts.push([String(it.id), i === 0 ? `Start of warm-ups (${label(it)})` : label(it)]));
+  const same = sel.options.length === opts.length && opts.every(([v, t], i) => sel.options[i].value === v && sel.options[i].text === t);
+  if (!same) {
+    sel.replaceChildren(...opts.map(([v, t]) => new Option(t, v)));
+  }
+  sel.value = String(plan.caffeinePin);
 }
 function caffeineNow(at, t) {
   return !!at && at.getTime() <= t && t - at.getTime() < CAFFEINE_SHOWN;
@@ -1131,6 +1162,10 @@ function init() {
     plan.gap = e.target.value;
     // The per-item placeholders show the default, so they follow it.
     document.querySelectorAll(".item-gap").forEach((g) => (g.placeholder = String(num(plan.gap) ?? DEFAULT_GAP)));
+    edited();
+  });
+  $("caffeine-pin").addEventListener("change", (e) => {
+    plan.caffeinePin = e.target.value === "" ? "" : Number(e.target.value);
     edited();
   });
   $("caffeine").addEventListener("input", (e) => {
