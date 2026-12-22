@@ -8,10 +8,9 @@
 //! any the server is missing, which is what covers the data directory itself
 //! being lost; see `boot` below for how it tells that apart from a delete.
 //!
-//! The site is public and there is no login - anyone with the link can pick a
-//! name - so everything a caller can make the server hold is capped: the
+//! There are no accounts: anyone the allowlist admits (src/auth.rs) can pick
+//! any name. Everything a caller can make the server hold is capped: the
 //! number of lifters, the size of a name, of a plan and of every field in it.
-//! The worst a stranger can do is fill the table, which a restart empties.
 
 use std::collections::BTreeMap;
 use std::path::Path as FsPath;

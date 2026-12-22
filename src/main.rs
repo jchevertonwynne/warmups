@@ -4,20 +4,23 @@
 //! timing logic runs in the browser (static/app.js). The server's one job
 //! beyond serving them is the plans: each lifter's warm-ups for squat, bench
 //! and deadlift, held in memory so any device can open them (src/plans.rs).
-//! There is no disk, so the cluster still treats the app as stateless.
+//! With --data-dir they are saved to disk too (src/disk.rs).
 
+mod auth;
 mod disk;
 mod plans;
 mod push;
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use clap::Parser;
+use homelab::access::Allowlist;
 
 /// What this app calls itself to Tempo, Pyroscope and the homelab dashboard.
 /// Read from Cargo.toml rather than written out, because scripts/create-app.sh
@@ -41,6 +44,16 @@ struct Args {
     /// restart. Without it everything is held in memory only.
     #[arg(long)]
     data_dir: Option<std::path::PathBuf>,
+    /// Comma-separated addresses this hostname's Cloudflare Access policy
+    /// admits; anyone else is refused. Required unless --dev-user is set. Also
+    /// read from the environment, so the Deployment can set it before an image
+    /// that knows it is running: an unknown flag stops the pod, an unknown
+    /// variable does not.
+    #[arg(long, env = "ALLOWED_EMAILS", default_value = "")]
+    allowed_emails: String,
+    /// Email to assume when no Access header is present. Local development only.
+    #[arg(long, default_value = "")]
+    dev_user: String,
 }
 
 #[tokio::main]
@@ -49,6 +62,15 @@ async fn main() -> anyhow::Result<()> {
     // First, so that everything after it — including why the app is giving
     // up, if it does — is a JSON line in Loki.
     let tracing = homelab::init(SERVICE, &args.otel_endpoint)?;
+    let allow = Allowlist::new(&args.allowed_emails, &args.dev_user);
+    // Fatal: an empty list admits everyone, so a pod whose ConfigMap never
+    // arrived should crashloop visibly rather than serve.
+    allow
+        .check()
+        .map_err(|e| anyhow::anyhow!("access config: {e}"))?;
+    if !allow.dev_user().is_empty() {
+        tracing::warn!("--dev-user is set; requests without an Access header are that user");
+    }
     homelab::profiling::spawn(args.pprof_addr);
     let (store, push) = match &args.data_dir {
         Some(dir) => {
@@ -63,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     push.clone().spawn();
-    let served = homelab::serve::run(args.addr, app(store.clone(), push.clone())).await;
+    let served = homelab::serve::run(args.addr, app(store.clone(), push.clone(), allow)).await;
     // After the last request has been answered, so nothing it saved is lost
     // to the half-second the background save waits for.
     store.flush();
@@ -73,10 +95,12 @@ async fn main() -> anyhow::Result<()> {
     served
 }
 
-/// Every route goes in before `instrument`, which only wraps the routes that
-/// exist when it runs: one added after it is served, but never counted or
-/// traced.
-fn app(store: plans::Store, push: push::Push) -> Router {
+/// Everything but the probe and the metrics is behind `auth::authenticate`,
+/// unknown paths included, so a route added to `pages` or `api` cannot forget
+/// it. Every route goes in before `instrument_layered`, which only wraps the
+/// routes that exist when it runs: one added after it is served, but never
+/// counted or traced.
+fn app(store: plans::Store, push: push::Push, allow: Allowlist) -> Router {
     let notifications = Router::new()
         .route("/api/push/key", get(push::key))
         .route("/api/push", put(push::subscribe).delete(push::unsubscribe))
@@ -98,18 +122,24 @@ fn app(store: plans::Store, push: push::Push) -> Router {
             (store.clone(), push),
             with_boot,
         ));
-    homelab::http::instrument(
-        Router::new()
-            .merge(api)
-            .route("/healthz", get(healthz))
-            .route("/", get(index))
-            .route("/app.js", get(script))
-            .route("/style.css", get(stylesheet))
-            .route("/sw.js", get(service_worker))
-            .route("/manifest.webmanifest", get(manifest))
-            .route("/icon.svg", get(icon))
-            .route("/metrics", get(homelab::metrics::handler)),
-    )
+    let pages = Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(script))
+        .route("/style.css", get(stylesheet))
+        .route("/sw.js", get(service_worker))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/icon.svg", get(icon));
+    let private = pages
+        .merge(api)
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(allow),
+            auth::authenticate,
+        ));
+    let open = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(homelab::metrics::handler));
+    homelab::http::instrument_layered(open, private, &[])
 }
 
 /// What the readiness and liveness probes hit. Keep it cheap and free of
@@ -223,12 +253,67 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::extract::Request;
-    use axum::http::StatusCode;
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
     fn test_app(store: plans::Store) -> Router {
-        app(store.clone(), push::Push::new(store))
+        // The dev user stands in for the header, so the tests of everything
+        // else need not send one; the refusals have a test of their own.
+        app(
+            store.clone(),
+            push::Push::new(store),
+            Allowlist::new("", "dev@x.com"),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_the_allowlist_gets_in() {
+        let store = plans::Store::default();
+        let app = app(
+            store.clone(),
+            push::Push::new(store),
+            Allowlist::new("me@x.com", ""),
+        );
+        let status = |method: &'static str, path: &'static str, user: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut req = Request::builder().method(method).uri(path);
+                if let Some(user) = user {
+                    req = req.header(homelab::access::EMAIL_HEADER, user);
+                }
+                let req = req.body(Body::empty()).unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+        for (method, path) in [
+            ("GET", "/"),
+            ("GET", "/app.js"),
+            ("GET", "/api/lifters"),
+            ("PUT", "/api/lifters/Sam"),
+            ("DELETE", "/api/lifters/Sam"),
+            ("GET", "/api/push/key"),
+            ("GET", "/nope"),
+        ] {
+            for user in [None, Some(""), Some("other@x.com")] {
+                assert_eq!(
+                    status(method, path, user).await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {path} as {user:?}"
+                );
+            }
+        }
+        assert_eq!(status("GET", "/", Some("Me@X.com")).await, StatusCode::OK);
+        assert_eq!(
+            status("PUT", "/api/lifters/Sam", Some("me@x.com")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status("GET", "/nope", Some("me@x.com")).await,
+            StatusCode::NOT_FOUND
+        );
+        // The probes and Alloy have no Access session to present.
+        assert_eq!(status("GET", "/healthz", None).await, StatusCode::OK);
+        assert_eq!(status("GET", "/metrics", None).await, StatusCode::OK);
     }
 
     async fn get(path: &str) -> (StatusCode, String) {
@@ -345,7 +430,7 @@ mod tests {
         );
     }
 
-    // Public, with no login: everything a stranger can make it hold is capped.
+    // Everything a client can make it hold is capped.
     #[tokio::test]
     async fn refuses_what_it_should_not_hold() {
         let app = test_app(plans::Store::default());
