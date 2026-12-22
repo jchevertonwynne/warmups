@@ -24,9 +24,9 @@
 //!   - RFC 8291 + RFC 8188: the payload, encrypted to the browser's key with
 //!     ECDH, HKDF and AES-128-GCM in a single aes128gcm record.
 //!
-//! The server will POST to whatever endpoint a page hands it, and the site is
-//! public, so endpoints are restricted to the known push services. Without
-//! that this is an open relay into the cluster's network.
+//! The server will POST to whatever endpoint a page hands it, so endpoints are
+//! restricted to the known push services. Without that this is a relay into
+//! the cluster's network for anyone signed in.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -727,6 +727,7 @@ pub async fn unsubscribe(State(push): State<Push>, Json(req): Json<Unsubscribe>)
 mod tests {
     use super::*;
     use crate::plans::{Item, Unit};
+    use homelab::access::Allowlist;
 
     fn plan(eta: &str) -> Plan {
         Plan {
@@ -967,7 +968,7 @@ mod tests {
         let store = Store::default();
         let push = Push::new(store.clone());
         // Platform 10:00Z: Bands 09:25, 60 kg 09:40, 92.5 kg 09:50.
-        let app = crate::app(store, push.clone());
+        let app = crate::app(store, push.clone(), Allowlist::new("", "dev@x.com"));
         let body = serde_json::to_string(&serde_json::json!({
             "eta": "10:00", "gap": 10, "unit": "kg", "items": [
                 {"kind": "other", "text": "Bands", "gap": 15},

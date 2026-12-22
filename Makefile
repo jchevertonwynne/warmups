@@ -10,7 +10,7 @@ help:
 	@echo "make fmt   - cargo fmt"
 
 run:
-	cargo run -- --addr $(ADDR)
+	cargo run -- --addr $(ADDR) --dev-user dev@localhost
 
 test:
 	cargo test --locked

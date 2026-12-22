@@ -35,8 +35,8 @@ platform, tells you when to start, and counts down to each next thing.
   between sets.
 - **Lifters, and a plan per lift.** Pick your name (or add it with **+ New**),
   then switch between Squat, Bench and Deadlift — each has its own platform
-  time and warm-ups. There's no login: anyone with the link can see and edit
-  any lifter.
+  time and warm-ups. The site is behind Cloudflare Access; anyone on its
+  allowlist can see and edit any lifter.
 - **Any device.** Plans save to the server as you type, so a coach can set them
   up and the lifter can watch the countdown on their own phone; an open page
   picks up the other's changes within ten seconds. `?lifter=Sam&lift=bench`
@@ -70,11 +70,18 @@ A page only restores a missing lifter when the boot ID has changed since it
 last saw them, so a phone left open on a deleted lifter doesn't bring them
 back.
 
-Because the site is public, everything the server holds is capped
+Everything the server holds is capped
 (`src/plans.rs`): 200 lifters, 40-character names, 40 items per plan, 16 KB
 request bodies, and plans are typed and validated rather than stored as given.
-The worst a stranger can do is fill the table, and deleting lifters empties
-it.
+
+### Who can get in
+
+Cloudflare Access signs people in at the edge, and the app checks the address
+it passes on against the same allowlist (`src/auth.rs`), refusing everyone else
+even if Access is ever removed from the hostname. The list comes from
+`infrastructure/cloudflared/access-policy.json` in
+[homelab](https://github.com/jchevertonwynne/homelab): add a coach there. The
+app will not start without one; `make run` uses `--dev-user` instead.
 
 ### Notifications
 
@@ -92,7 +99,7 @@ phone locked through a deploy keeps getting reminders. If that file is lost the
 key changes; responses carry its ID in `X-Warmups-Push`, and a page that sees
 it change re-subscribes the next time it's open.
 
-Because anyone can subscribe, the server only ever POSTs to the browsers' push
+Because a subscription names its own endpoint, the server only ever POSTs to the browsers' push
 services (FCM, Mozilla, Apple, WNS), never to an arbitrary URL, and keeps at
 most 500 subscriptions.
 
