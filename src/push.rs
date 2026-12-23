@@ -43,9 +43,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hkdf::Hkdf;
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint as _;
+use p256::elliptic_curve::Generate as _;
+use p256::elliptic_curve::sec1::ToSec1Point as _;
 use p256::{PublicKey, SecretKey};
-use rand_core::{OsRng, RngCore as _};
 use serde::{Deserialize, Serialize};
 use sha2_push::Sha256;
 
@@ -107,11 +107,11 @@ pub struct Vapid {
 
 impl Vapid {
     pub fn generate() -> Self {
-        Self::from_key(SigningKey::random(&mut OsRng))
+        Self::from_key(SigningKey::generate())
     }
 
     fn from_key(key: SigningKey) -> Self {
-        let point = key.verifying_key().to_encoded_point(false);
+        let point = key.verifying_key().to_sec1_point(false);
         Vapid {
             public: B64.encode(point.as_bytes()),
             key,
@@ -184,12 +184,12 @@ impl Receiver {
 /// RFC 8291: one aes128gcm record holding `plaintext`, encrypted to `to`.
 fn encrypt(to: &Receiver, plaintext: &[u8]) -> Vec<u8> {
     let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
-    encrypt_with(to, plaintext, &SecretKey::random(&mut OsRng), salt)
+    getrandom::fill(&mut salt).expect("the system's random source always works");
+    encrypt_with(to, plaintext, &SecretKey::generate(), salt)
 }
 
 fn encrypt_with(to: &Receiver, plaintext: &[u8], ours: &SecretKey, salt: [u8; 16]) -> Vec<u8> {
-    let our_public = ours.public_key().to_encoded_point(false);
+    let our_public = ours.public_key().to_sec1_point(false);
     let shared = p256::ecdh::diffie_hellman(ours.to_nonzero_scalar(), to.public.as_affine());
 
     // The input key material mixes in the subscription's auth secret, so a
@@ -422,6 +422,22 @@ pub struct Outgoing {
     body: Vec<u8>,
 }
 
+/// Verifies against Mozilla's roots, compiled into the binary. reqwest would
+/// otherwise read the system's store, and a scratch image has none.
+fn tls() -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    // Deprecated for lacking post-quantum key exchange, which rustls offers
+    // only through aws-lc-rs; Cargo.toml says why this is built on ring.
+    #[expect(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports TLS 1.2 and 1.3")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
 impl Push {
     pub fn new(plans: Store) -> Self {
         Self::with_key(plans, Vapid::generate())
@@ -433,6 +449,7 @@ impl Push {
             plans,
             subs: Arc::default(),
             http: reqwest::Client::builder()
+                .tls_backend_preconfigured(tls())
                 .timeout(Duration::from_secs(15))
                 .build()
                 .expect("an HTTPS client with compiled-in roots always builds"),
@@ -882,8 +899,8 @@ mod tests {
     /// RFC's own steps rather than against itself.
     #[test]
     fn a_browser_can_decrypt_the_payload() {
-        let browser = SecretKey::random(&mut OsRng);
-        let browser_pub = browser.public_key().to_encoded_point(false);
+        let browser = SecretKey::generate();
+        let browser_pub = browser.public_key().to_sec1_point(false);
         let auth = [7u8; 16];
         let keys = Keys {
             p256dh: B64.encode(browser_pub.as_bytes()),
@@ -920,6 +937,37 @@ mod tests {
         assert_eq!(plain, b"{\"title\":\"hi\"}\x02");
     }
 
+    /// The worked example in RFC 8291, section 5. The test above decrypts with
+    /// the same crates that encrypted, so it would not notice them both
+    /// changing; this one would.
+    #[test]
+    fn encryption_matches_the_rfcs_example() {
+        let to = Receiver::parse(&Keys {
+            p256dh: "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcx\
+                     aOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"
+                .into(),
+            auth: "BTBZMqHH6r4Tts7J_aSIgg".into(),
+        })
+        .unwrap();
+        let ours = B64
+            .decode("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")
+            .unwrap();
+        let ours = SecretKey::from_slice(&ours).unwrap();
+        let salt = B64.decode("DGv6ra1nlYgDCS1FRnbzlw").unwrap();
+        let body = encrypt_with(
+            &to,
+            b"When I grow up, I want to be a watermelon",
+            &ours,
+            salt.try_into().unwrap(),
+        );
+        assert_eq!(
+            B64.encode(body),
+            "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27ml\
+             mlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPT\
+             pK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+        );
+    }
+
     #[test]
     fn vapid_token_verifies_with_the_public_key() {
         use p256::ecdsa::VerifyingKey;
@@ -944,9 +992,9 @@ mod tests {
     }
 
     fn subscribe_sam(push: &Push, endpoint: &str, checked_ms: i64) {
-        let browser = SecretKey::random(&mut OsRng);
+        let browser = SecretKey::generate();
         let keys = Keys {
-            p256dh: B64.encode(browser.public_key().to_encoded_point(false).as_bytes()),
+            p256dh: B64.encode(browser.public_key().to_sec1_point(false).as_bytes()),
             auth: B64.encode([1u8; 16]),
         };
         push.subs().insert(
@@ -1004,12 +1052,12 @@ mod tests {
     async fn switching_lift_repoints_without_resetting_the_clock() {
         let store = Store::default();
         let push = Push::new(store);
-        let browser = SecretKey::random(&mut OsRng);
+        let browser = SecretKey::generate();
         let req = |lift: &str| Subscribe {
             subscription: BrowserSubscription {
                 endpoint: "https://fcm.googleapis.com/fcm/send/x".into(),
                 keys: Keys {
-                    p256dh: B64.encode(browser.public_key().to_encoded_point(false).as_bytes()),
+                    p256dh: B64.encode(browser.public_key().to_sec1_point(false).as_bytes()),
                     auth: B64.encode([2u8; 16]),
                 },
             },
