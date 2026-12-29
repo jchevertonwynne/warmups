@@ -34,13 +34,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
-use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use hkdf::Hkdf;
+use homelab::account::Caller;
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::elliptic_curve::Generate as _;
@@ -50,7 +51,8 @@ use serde::{Deserialize, Serialize};
 use sha2_push::Sha256;
 
 use crate::disk::{self, Saver};
-use crate::plans::{self, Kind, Lift, Plan, Store};
+use crate::plans::{self, Key, Kind, Lift, Plan, Store};
+use crate::who::{READ, Who};
 
 pub const MAX_SUBSCRIPTIONS: usize = 500;
 const MAX_ENDPOINT_CHARS: usize = 1024;
@@ -380,7 +382,10 @@ struct Subscription {
     keys: Keys,
     receiver: Receiver,
     origin: String,
-    lifter: String,
+    /// Whose phone it is. None for one from before there were accounts, until
+    /// the owner claims it along with the plans.
+    account: Option<String>,
+    lifter: Key,
     lift: Lift,
     tz_offset_min: i32,
     /// Everything at or before this has been considered already.
@@ -410,6 +415,11 @@ struct File {
 struct SubFile {
     endpoint: String,
     keys: Keys,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    /// The account the lifter belongs to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
     lifter: String,
     lift: Lift,
     tz_offset_min: i32,
@@ -417,6 +427,9 @@ struct SubFile {
 
 /// A notification ready to send.
 pub struct Outgoing {
+    /// Whose phone it is for, and whose plan it is about.
+    account: Option<String>,
+    owner: Option<String>,
     pub endpoint: String,
     origin: String,
     body: Vec<u8>,
@@ -481,7 +494,11 @@ impl Push {
                             keys: s.keys,
                             receiver,
                             origin,
-                            lifter: s.lifter,
+                            account: s.account,
+                            lifter: Key {
+                                owner: s.owner,
+                                name: s.lifter,
+                            },
                             lift: s.lift,
                             tz_offset_min: s.tz_offset_min,
                             checked_ms: now,
@@ -512,7 +529,9 @@ impl Push {
                 .map(|(endpoint, s)| SubFile {
                     endpoint: endpoint.clone(),
                     keys: s.keys.clone(),
-                    lifter: s.lifter.clone(),
+                    account: s.account.clone(),
+                    owner: s.lifter.owner.clone(),
+                    lifter: s.lifter.name.clone(),
                     lift: s.lift,
                     tz_offset_min: s.tz_offset_min,
                 })
@@ -545,22 +564,37 @@ impl Push {
         self.subs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Gives `account` the phones from before there were accounts, as
+    /// `Store::claim` gives it the plans they follow.
+    pub fn claim(&self, account: &str) {
+        for sub in self.subs().values_mut() {
+            if sub.account.is_none() {
+                sub.account = Some(account.to_string());
+                sub.lifter.owner = Some(account.to_string());
+            }
+        }
+        self.changed();
+    }
+
     fn payload(sub: &Subscription, endpoint: &str, title: &str, body: &str) -> Outgoing {
         let msg = serde_json::json!({
             "title": title,
             "body": body,
             // One tag per lifter: each reminder replaces the last rather than
             // stacking up a pile of stale ones.
-            "tag": format!("warmups-{}", sub.lifter),
+            "tag": format!("warmups-{}-{}", sub.lifter.owner.as_deref().unwrap_or_default(), sub.lifter.name),
             "url": format!(
-                "/?lifter={}&lift={}",
-                encode(&sub.lifter),
+                "/?account={}&lifter={}&lift={}",
+                encode(sub.lifter.owner.as_deref().unwrap_or_default()),
+                encode(&sub.lifter.name),
                 sub.lift.name()
             ),
         });
         Outgoing {
             endpoint: endpoint.to_string(),
             origin: sub.origin.clone(),
+            account: sub.account.clone(),
+            owner: sub.lifter.owner.clone(),
             body: encrypt(&sub.receiver, msg.to_string().as_bytes()),
         }
     }
@@ -612,15 +646,40 @@ impl Push {
         }
     }
 
+    /// Whether the phone's owner may still see the plan. A coach who has been
+    /// removed stops getting reminders, and is dropped rather than asked about
+    /// again. If accounts cannot say, this one is not sent.
+    async fn allowed(&self, who: &Who, msg: &Outgoing) -> bool {
+        let (Some(account), Some(owner)) = (&msg.account, &msg.owner) else {
+            // From before there were accounts, and not yet claimed.
+            return true;
+        };
+        match who.may_read(account, owner).await {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::info!("dropping a push subscription to plans no longer shared");
+                self.subs().remove(&msg.endpoint);
+                self.changed();
+                false
+            }
+            Err(err) => {
+                tracing::error!(error = format!("{err:#}"), "may this phone be notified");
+                false
+            }
+        }
+    }
+
     /// The scheduler: runs for the life of the process.
-    pub fn spawn(self) {
+    pub fn spawn(self, who: Who) {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(TICK);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
                 for msg in self.due(now_ms()) {
-                    self.send(msg).await;
+                    if self.allowed(&who, &msg).await {
+                        self.send(msg).await;
+                    }
                 }
             }
         });
@@ -659,6 +718,8 @@ pub struct BrowserSubscription {
 #[serde(rename_all = "camelCase")]
 pub struct Subscribe {
     pub subscription: BrowserSubscription,
+    /// The account the lifter belongs to.
+    pub owner: String,
     pub lifter: String,
     pub lift: String,
     /// Minutes east of UTC: -Date.getTimezoneOffset().
@@ -673,15 +734,20 @@ pub struct Subscribe {
 /// Points this device's notifications at one lifter and lift, replacing
 /// whatever it was following before, and with `hello` sends one straight
 /// away so the lifter knows they work.
-pub async fn subscribe(State(push): State<Push>, Json(req): Json<Subscribe>) -> Response {
+pub async fn subscribe(
+    State(push): State<Push>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<Subscribe>,
+) -> Response {
     let Some(origin) = endpoint_origin(&req.subscription.endpoint) else {
         return bad(StatusCode::UNPROCESSABLE_ENTITY, "not a known push service");
     };
     let Some(receiver) = Receiver::parse(&req.subscription.keys) else {
         return bad(StatusCode::UNPROCESSABLE_ENTITY, "bad subscription keys");
     };
-    let Some((key, display)) = plans::clean_name(&req.lifter) else {
-        return bad(StatusCode::BAD_REQUEST, "bad name");
+    let (lifter, display) = match plans::find(&caller, READ, req.owner, &req.lifter) {
+        Ok(found) => found,
+        Err(refusal) => return refusal,
     };
     let Some(lift) = Lift::parse(&req.lift) else {
         return bad(
@@ -693,6 +759,8 @@ pub async fn subscribe(State(push): State<Push>, Json(req): Json<Subscribe>) -> 
         return bad(StatusCode::UNPROCESSABLE_ENTITY, "bad timezone offset");
     }
     let endpoint = req.subscription.endpoint;
+    // An endpoint is its phone's secret, so whoever has it may re-point it:
+    // that is a phone somebody else has since signed in on.
     let hello = {
         let mut subs = push.subs();
         // Re-pointing an existing subscription keeps its clock, so nothing
@@ -704,7 +772,8 @@ pub async fn subscribe(State(push): State<Push>, Json(req): Json<Subscribe>) -> 
             keys: req.subscription.keys,
             receiver,
             origin,
-            lifter: key,
+            account: Some(caller.account.id),
+            lifter,
             lift,
             tz_offset_min: req.tz_offset,
             checked_ms: subs.get(&endpoint).map_or_else(now_ms, |s| s.checked_ms),
@@ -744,7 +813,6 @@ pub async fn unsubscribe(State(push): State<Push>, Json(req): Json<Unsubscribe>)
 mod tests {
     use super::*;
     use crate::plans::{Item, Unit};
-    use homelab::access::Allowlist;
 
     fn plan(eta: &str) -> Plan {
         Plan {
@@ -991,7 +1059,8 @@ mod tests {
         key.verify(signed.as_bytes(), &sig).unwrap();
     }
 
-    fn subscribe_sam(push: &Push, endpoint: &str, checked_ms: i64) {
+    /// `account`'s phone, following Sam's own squat.
+    fn subscribe_sam(push: &Push, account: &str, endpoint: &str, checked_ms: i64) {
         let browser = SecretKey::generate();
         let keys = Keys {
             p256dh: B64.encode(browser.public_key().to_sec1_point(false).as_bytes()),
@@ -1003,7 +1072,11 @@ mod tests {
                 receiver: Receiver::parse(&keys).unwrap(),
                 keys,
                 origin: "https://fcm.googleapis.com".into(),
-                lifter: "sam".into(),
+                account: Some(account.into()),
+                lifter: Key {
+                    owner: Some("sam".into()),
+                    name: "sam".into(),
+                },
                 lift: Lift::Squat,
                 tz_offset_min: 0,
                 checked_ms,
@@ -1016,7 +1089,7 @@ mod tests {
         let store = Store::default();
         let push = Push::new(store.clone());
         // Platform 10:00Z: Bands 09:25, 60 kg 09:40, 92.5 kg 09:50.
-        let app = crate::app(store, push.clone(), Allowlist::new("", "dev@x.com"));
+        let app = crate::app(store, push.clone(), crate::tests::people());
         let body = serde_json::to_string(&serde_json::json!({
             "eta": "10:00", "gap": 10, "unit": "kg", "items": [
                 {"kind": "other", "text": "Bands", "gap": 15},
@@ -1026,13 +1099,14 @@ mod tests {
         use tower::ServiceExt as _;
         let req = axum::http::Request::builder()
             .method("PUT")
-            .uri("/api/lifters/Sam/squat")
+            .uri("/api/lifters/sam/Sam/squat")
+            .header("x-test-user", "sam")
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body))
             .unwrap();
         assert!(app.oneshot(req).await.unwrap().status().is_success());
 
-        subscribe_sam(&push, "https://fcm.googleapis.com/a", NINE_UTC);
+        subscribe_sam(&push, "sam", "https://fcm.googleapis.com/a", NINE_UTC);
         let at = |hh: i64, mm: i64| NINE_UTC + ((hh - 9) * 60 + mm) * MINUTE_MS;
         assert!(push.due(at(9, 24)).is_empty());
         assert_eq!(push.due(at(9, 25)).len(), 1); // Bands
@@ -1044,8 +1118,63 @@ mod tests {
         assert!(push.due(at(10, 5)).is_empty());
 
         // Far too late is dropped, not sent.
-        subscribe_sam(&push, "https://fcm.googleapis.com/b", NINE_UTC);
+        subscribe_sam(&push, "sam", "https://fcm.googleapis.com/b", NINE_UTC);
         assert_eq!(push.due(at(9, 41)).len(), 1); // only 60 kg; Bands is stale
+    }
+
+    fn as_user(id: &str) -> Extension<Caller> {
+        let Who::Test(people) = crate::tests::people() else {
+            unreachable!()
+        };
+        Extension(people.iter().find(|c| c.account.id == id).unwrap().clone())
+    }
+
+    #[tokio::test]
+    async fn a_removed_coach_stops_getting_reminders() {
+        let push = Push::new(Store::default());
+        let who = crate::tests::people();
+        for (account, allowed) in [("sam", true), ("coach", true), ("stranger", false)] {
+            let endpoint = format!("https://fcm.googleapis.com/{account}");
+            subscribe_sam(&push, account, &endpoint, 0);
+            let msg = Push::payload(&push.subs()[&endpoint], &endpoint, "t", "b");
+            assert_eq!(push.allowed(&who, &msg).await, allowed, "{account}");
+            assert_eq!(push.subs().contains_key(&endpoint), allowed, "{account}");
+        }
+        // Their own never depend on accounts being there to ask.
+        let msg = |account: &str| {
+            let endpoint = format!("https://fcm.googleapis.com/{account}");
+            Push::payload(&push.subs()[&endpoint], &endpoint, "t", "b")
+        };
+        let (own, coach) = (msg("sam"), msg("coach"));
+        assert!(push.allowed(&Who::Nobody, &own).await);
+        assert!(!push.allowed(&Who::Nobody, &coach).await);
+    }
+
+    #[tokio::test]
+    async fn only_who_may_look_can_subscribe() {
+        let push = Push::new(Store::default());
+        let browser = SecretKey::generate();
+        for (user, status) in [
+            ("viewer", StatusCode::NO_CONTENT),
+            ("stranger", StatusCode::NOT_FOUND),
+        ] {
+            let req = Subscribe {
+                subscription: BrowserSubscription {
+                    endpoint: "https://fcm.googleapis.com/fcm/send/y".into(),
+                    keys: Keys {
+                        p256dh: B64.encode(browser.public_key().to_sec1_point(false).as_bytes()),
+                        auth: B64.encode([2u8; 16]),
+                    },
+                },
+                owner: "sam".into(),
+                lifter: "Sam".into(),
+                lift: "squat".into(),
+                tz_offset: 0,
+                hello: false,
+            };
+            let r = subscribe(State(push.clone()), as_user(user), Json(req)).await;
+            assert_eq!(r.status(), status, "{user}");
+        }
     }
 
     #[tokio::test]
@@ -1061,20 +1190,21 @@ mod tests {
                     auth: B64.encode([2u8; 16]),
                 },
             },
+            owner: "sam".into(),
             lifter: "Dan".into(),
             lift: lift.into(),
             tz_offset: 0,
             // false, so no test notification is attempted from a unit test.
             hello: false,
         };
-        let r = subscribe(State(push.clone()), Json(req("squat"))).await;
+        let r = subscribe(State(push.clone()), as_user("sam"), Json(req("squat"))).await;
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
         let first = push.subs()["https://fcm.googleapis.com/fcm/send/x"].checked_ms;
         push.subs()
             .get_mut("https://fcm.googleapis.com/fcm/send/x")
             .unwrap()
             .checked_ms = 42;
-        let r = subscribe(State(push.clone()), Json(req("bench"))).await;
+        let r = subscribe(State(push.clone()), as_user("sam"), Json(req("bench"))).await;
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
         let subs = push.subs();
         assert_eq!(subs.len(), 1);
@@ -1088,7 +1218,7 @@ mod tests {
         let dir = crate::disk::temp_dir("push");
         let path = dir.join("push.json");
         let first = Push::open(Store::default(), &path).unwrap();
-        subscribe_sam(&first, "https://fcm.googleapis.com/a", 0);
+        subscribe_sam(&first, "sam", "https://fcm.googleapis.com/a", 0);
         first.flush();
         let key = first.vapid.public().to_string();
 
@@ -1101,7 +1231,9 @@ mod tests {
         assert_eq!(again.key_id(), first.key_id());
         let subs = again.subs();
         let sub = &subs["https://fcm.googleapis.com/a"];
-        assert_eq!((sub.lifter.as_str(), sub.lift), ("sam", Lift::Squat));
+        assert_eq!((sub.lifter.name.as_str(), sub.lift), ("sam", Lift::Squat));
+        assert_eq!(sub.account.as_deref(), Some("sam"));
+        assert_eq!(sub.lifter.owner.as_deref(), Some("sam"));
         // What fell due while it was down is not sent late.
         assert!(sub.checked_ms > 0);
     }

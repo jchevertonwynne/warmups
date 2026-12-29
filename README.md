@@ -22,7 +22,7 @@ platform, tells you when to start, and counts down to each next thing.
   warm-up and attempt, plus any weight you type. Squats can use a power bar
   (20 kg) or a squat bar (25 kg); bench and deadlift use the power bar. 2.5 kg
   collars on or off, remembered per lift on each phone.
-- **Notifications.** Tick *Notify this phone* and the phone buzzes when each of
+- **Notifications**, with an account. Tick *Notify this phone* and the phone buzzes when each of
   the open lifter's warm-ups is due, and when it's time for the platform,
   even with the screen locked. It follows whichever lifter and lift is open.
   On iPhone, add the page to the Home Screen first (Share → Add to Home
@@ -35,24 +35,33 @@ platform, tells you when to start, and counts down to each next thing.
   between sets.
 - **Lifters, and a plan per lift.** Pick your name (or add it with **+ New**),
   then switch between Squat, Bench and Deadlift — each has its own platform
-  time and warm-ups. The site is behind Cloudflare Access; anyone on its
-  allowlist can see and edit any lifter.
-- **Any device.** Plans save to the server as you type, so a coach can set them
-  up and the lifter can watch the countdown on their own phone; an open page
-  picks up the other's changes within ten seconds. `?lifter=Sam&lift=bench`
-  links straight to a plan.
+  time and warm-ups. An account can have
+  several, and share them with other people (below).
+- **No account needed.** Plans are then kept in the browser, and nothing about
+  them is sent to the server.
+- **Any device, with one.** Signed in, plans save to the server as you type, so
+  a coach can set them up and the lifter can watch the countdown on their own
+  phone; an open page picks up the other's changes within ten seconds. The
+  page's address links straight to the plan that is open, for anyone it is
+  shared with. Plans made before signing in are offered to the account.
 
 ### Where the plans live
 
 In memory, saved to JSON files under `--data-dir` (`src/disk.rs`), so they
 survive restarts and deploys:
 
-- `plans.json` — every lifter and plan. Rewritten whole a moment after each
+- `plans.json` — every account's lifters and plans. Rewritten whole a moment after each
   change (coalesced, written to a temp file and renamed, so it is never half
   written) and once more on shutdown. The backup job copies it nightly.
 - `push.json` — the VAPID key and the phones subscribed to notifications. Not
   backed up: it is useless without the phones, and they re-subscribe on their
   own (below) if it is lost.
+
+Version 2 of `plans.json` says which account each lifter belongs to. Lifters in
+a version 1 file belong to nobody, and nobody can see them, until the owner of
+the accounts service signs in and is given them all. An image from before
+accounts would read a version 2 file and then drop the owners on its first
+save, so rolling back that far means restoring a backup from before it too.
 
 A file that exists but can't be parsed stops the server from starting, rather
 than starting empty and overwriting it on the first save. Without
@@ -71,17 +80,29 @@ last saw them, so a phone left open on a deleted lifter doesn't bring them
 back.
 
 Everything the server holds is capped
-(`src/plans.rs`): 200 lifters, 40-character names, 40 items per plan, 16 KB
+(`src/plans.rs`): 200 lifters on an account, 40-character names, 40 items per plan, 16 KB
 request bodies, and plans are typed and validated rather than stored as given.
 
-### Who can get in
+### Who can see what
 
-Cloudflare Access signs people in at the edge, and the app checks the address
-it passes on against the same allowlist (`src/auth.rs`), refusing everyone else
-even if Access is ever removed from the hostname. The list comes from
-`infrastructure/cloudflared/access-policy.json` in
-[homelab](https://github.com/jchevertonwynne/homelab): add a coach there. The
-app will not start without one; `make run` uses `--dev-user` instead.
+The page is public. Sign-in is through
+[accounts](https://github.com/jchevertonwynne/accounts), and every route that
+touches a saved plan is behind it (`src/who.rs`). A lifter's account can do
+anything with them, and can share all of its lifters, from the accounts site,
+as one of two roles this app declares:
+
+| | look | edit plans, add lifters | delete lifters |
+|---|---|---|---|
+| Coach | yes | yes | no |
+| Viewer | yes | no | no |
+
+Anyone else is told the lifter does not exist. Removing someone takes effect
+within a minute, their notifications included. If accounts is down, signed-in
+pages carry on from the phone's own copy and save when it is back, and a
+lifter's own notifications still arrive.
+
+The app does not read the Cloudflare Access header, which on a public hostname
+is whatever the visitor sent.
 
 ### Notifications
 
@@ -107,16 +128,18 @@ most 500 subscriptions.
 
 | | |
 |---|---|
-| `GET /api/lifters` | every lifter and which lifts they have a plan for |
-| `GET /api/lifters/{name}` | a lifter's plans, each with a revision number |
-| `PUT /api/lifters/{name}` | add a lifter (idempotent) |
-| `DELETE /api/lifters/{name}` | delete a lifter and all their plans |
-| `PUT /api/lifters/{name}/{squat\|bench\|deadlift}` | save a plan; creates the lifter if needed |
+| `GET /api/me` | who is signed in, if anyone; the one route open to everybody |
+| `GET /api/lifters` | every lifter you may see, and which lifts they have a plan for |
+| `GET /api/lifters/{owner}/{name}` | a lifter's plans, each with a revision number |
+| `PUT /api/lifters/{owner}/{name}` | add a lifter (idempotent) |
+| `DELETE /api/lifters/{owner}/{name}` | delete a lifter and all their plans |
+| `PUT /api/lifters/{owner}/{name}/{squat\|bench\|deadlift}` | save a plan; creates the lifter if needed |
 | `GET /api/push/key` | the VAPID public key to subscribe with |
 | `PUT /api/push` | point this phone's notifications at a lifter and lift |
 | `DELETE /api/push` | stop this phone's notifications |
 
-Names are matched ignoring case and surrounding spaces.
+`owner` is an account id. Names are matched ignoring case and surrounding
+spaces, and two accounts can use the same one.
 
 ## How it's built
 
@@ -128,7 +151,8 @@ strict Content-Security-Policy, plus the plans API above and the `/healthz` and
 would hold a second, different set of plans.
 
 ```sh
-make run     # http://localhost:8097
+make run     # http://localhost:8097, with nobody signed in
+make run-accounts   # the same, with `make run` going in the accounts repo
 make check   # rustfmt, clippy, tests — what CI runs
 ```
 

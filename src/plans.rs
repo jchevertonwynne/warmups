@@ -8,23 +8,27 @@
 //! any the server is missing, which is what covers the data directory itself
 //! being lost; see `boot` below for how it tells that apart from a delete.
 //!
-//! There are no accounts: anyone the allowlist admits (src/auth.rs) can pick
-//! any name. Everything a caller can make the server hold is capped: the
-//! number of lifters, the size of a name, of a plan and of every field in it.
+//! Every lifter belongs to an account, and src/who.rs decides who may use
+//! whose. Two accounts can each have a "Sam". Everything a caller can make the
+//! server hold is capped: the number of lifters on an account, the size of a
+//! name, of a plan and of every field in it.
 
 use std::collections::BTreeMap;
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use homelab::account::Caller;
 use serde::{Deserialize, Serialize};
 
 use crate::disk::{self, Saver};
+use crate::who::{self, EDIT, READ};
 
-/// Enough for a club; small enough that the whole table is a few hundred KB.
+/// On one account. Enough for a club; small enough that all of theirs are a
+/// few hundred KB.
 pub const MAX_LIFTERS: usize = 200;
 pub const MAX_NAME_CHARS: usize = 40;
 pub const MAX_ITEMS: usize = 40;
@@ -213,10 +217,20 @@ pub struct Saved {
     pub plan: Plan,
 }
 
+/// Where a lifter is in the table.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Key {
+    /// The account's id. None for a lifter from before there were accounts,
+    /// until the owner of the accounts service first signs in and claims them
+    /// all; nobody can see one before that. Sorts first, which `claim` uses.
+    pub owner: Option<String>,
+    /// The folded form of the name, so "Sam" and "sam " are one lifter.
+    pub name: String,
+}
+
 #[derive(Default)]
 struct Lifter {
-    /// As typed; the table is keyed on the folded form, so "Sam" and "sam "
-    /// are one lifter.
+    /// As typed.
     name: String,
     plans: BTreeMap<Lift, Saved>,
 }
@@ -255,6 +269,9 @@ impl Default for Store {
     }
 }
 
+/// Version 1 had no owners.
+const VERSION: u32 = 2;
+
 /// plans.json. Lifters by display name; the folded key is derived on load.
 #[derive(Serialize, Deserialize)]
 struct File {
@@ -266,13 +283,15 @@ struct File {
 
 #[derive(Serialize, Deserialize)]
 struct LifterFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
     name: String,
     plans: BTreeMap<Lift, Saved>,
 }
 
 #[derive(Default)]
 struct Inner {
-    lifters: BTreeMap<String, Lifter>,
+    lifters: BTreeMap<Key, Lifter>,
     /// One counter for the whole store, so a revision is never reused even
     /// across a lifter being deleted and recreated.
     rev: u64,
@@ -294,15 +313,26 @@ impl Store {
     pub fn open(path: &FsPath) -> anyhow::Result<Store> {
         let mut store = Store::default();
         if let Some(file) = disk::read::<File>(path)? {
+            // Read by an older version, a newer file loses what that version
+            // does not know about on its first save.
+            anyhow::ensure!(
+                file.version <= VERSION,
+                "{} is version {}, and this build only knows {VERSION}",
+                path.display(),
+                file.version
+            );
             let mut inner = store.lock();
             inner.rev = file.rev;
             for l in file.lifters {
-                let Some((key, name)) = clean_name(&l.name) else {
-                    tracing::warn!(name = %l.name, "skipping a lifter whose name is no longer valid");
+                let Some((folded, name)) = clean_name(&l.name) else {
+                    tracing::warn!("skipping a lifter whose name is no longer valid");
                     continue;
                 };
                 inner.lifters.insert(
-                    key,
+                    Key {
+                        owner: l.owner,
+                        name: folded,
+                    },
                     Lifter {
                         name,
                         plans: l.plans,
@@ -326,13 +356,14 @@ impl Store {
     fn snapshot(&self) -> Vec<u8> {
         let inner = self.lock();
         let file = File {
-            version: 1,
+            version: VERSION,
             boot: self.boot.clone(),
             rev: inner.rev,
             lifters: inner
                 .lifters
-                .values()
-                .map(|l| LifterFile {
+                .iter()
+                .map(|(key, l)| LifterFile {
+                    owner: key.owner.clone(),
                     name: l.name.clone(),
                     plans: l.plans.clone(),
                 })
@@ -364,11 +395,31 @@ impl Store {
     /// A lifter's display name and their plan for one lift, if both exist.
     /// What the notification scheduler reads, so a plan edited on any device
     /// moves the notifications with it.
-    pub fn plan(&self, key: &str, lift: Lift) -> Option<(String, Plan)> {
+    pub fn plan(&self, key: &Key, lift: Lift) -> Option<(String, Plan)> {
         let inner = self.lock();
         let lifter = inner.lifters.get(key)?;
         let saved = lifter.plans.get(&lift)?;
         Some((lifter.name.clone(), saved.plan.clone()))
+    }
+
+    /// Gives `owner` every lifter from before there were accounts. Whether
+    /// there were any.
+    pub fn claim(&self, owner: &str) -> bool {
+        let mut inner = self.lock();
+        let mut any = false;
+        while let Some(first) = inner.lifters.first_entry()
+            && first.key().owner.is_none()
+        {
+            let (mut key, lifter) = first.remove_entry();
+            key.owner = Some(owner.to_string());
+            inner.lifters.insert(key, lifter);
+            any = true;
+        }
+        drop(inner);
+        if any {
+            self.changed();
+        }
+        any
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -385,119 +436,177 @@ fn bad(status: StatusCode, msg: &'static str) -> Response {
     (status, Json(serde_json::json!({ "error": msg }))).into_response()
 }
 
+/// The lifter a path names, if `caller` may use them for `permission`, and
+/// their name as typed.
+pub fn find(
+    caller: &Caller,
+    permission: &str,
+    owner: String,
+    name: &str,
+) -> Result<(Key, String), Response> {
+    who::check(caller, permission, &owner)?;
+    let Some((folded, display)) = clean_name(name) else {
+        return Err(bad(StatusCode::BAD_REQUEST, "bad name"));
+    };
+    let key = Key {
+        owner: Some(owner),
+        name: folded,
+    };
+    Ok((key, display))
+}
+
 #[derive(Serialize)]
 struct LifterSummary {
+    /// The account's id and name.
+    owner: String,
+    owner_name: String,
+    edit: bool,
     name: String,
     lifts: Vec<Lift>,
 }
 
-/// Every lifter, by name, with which lifts they have a plan for.
-pub async fn list(State(store): State<Store>) -> Response {
+/// Every lifter the caller may see, their own first, with which lifts each
+/// has a plan for.
+pub async fn list(State(store): State<Store>, Extension(caller): Extension<Caller>) -> Response {
+    let people = std::iter::once(&caller.account)
+        .chain(caller.access.iter().map(|a| &a.account))
+        .filter(|p| caller.can(READ, &p.id));
     let inner = store.lock();
-    let all: Vec<LifterSummary> = inner
-        .lifters
-        .values()
-        .map(|l| LifterSummary {
+    let mut all = vec![];
+    for person in people {
+        let first = Key {
+            owner: Some(person.id.clone()),
+            name: String::new(),
+        };
+        let theirs = inner
+            .lifters
+            .range(&first..)
+            .take_while(|(key, _)| key.owner == first.owner);
+        all.extend(theirs.map(|(_, l)| LifterSummary {
+            owner: person.id.clone(),
+            owner_name: person.name.clone(),
+            edit: caller.can(EDIT, &person.id),
             name: l.name.clone(),
             lifts: l.plans.keys().copied().collect(),
-        })
-        .collect();
+        }));
+    }
     Json(all).into_response()
 }
 
 #[derive(Serialize)]
 struct LifterView {
     name: String,
+    edit: bool,
     plans: BTreeMap<Lift, Saved>,
 }
 
-pub async fn get_lifter(State(store): State<Store>, Path(name): Path<String>) -> Response {
-    let Some((key, _)) = clean_name(&name) else {
-        return bad(StatusCode::BAD_REQUEST, "bad name");
-    };
+pub async fn get_lifter(
+    State(store): State<Store>,
+    Extension(caller): Extension<Caller>,
+    Path((owner, name)): Path<(String, String)>,
+) -> Result<Response, Response> {
+    let edit = caller.can(EDIT, &owner);
+    let (key, _) = find(&caller, READ, owner, &name)?;
     let inner = store.lock();
-    match inner.lifters.get(&key) {
-        Some(l) => Json(LifterView {
-            name: l.name.clone(),
-            plans: l.plans.clone(),
-        })
-        .into_response(),
-        None => bad(StatusCode::NOT_FOUND, "no such lifter"),
+    let Some(l) = inner.lifters.get(&key) else {
+        return Err(bad(StatusCode::NOT_FOUND, "no such lifter"));
+    };
+    Ok(Json(LifterView {
+        name: l.name.clone(),
+        edit,
+        plans: l.plans.clone(),
+    })
+    .into_response())
+}
+
+impl Inner {
+    /// The lifter at `key`, added if they are not there yet and the account
+    /// has room.
+    fn lifter(&mut self, key: Key, display: String) -> Result<&mut Lifter, Response> {
+        if !self.lifters.contains_key(&key) {
+            let theirs = self.lifters.keys().filter(|k| k.owner == key.owner);
+            if theirs.count() >= MAX_LIFTERS {
+                return Err(bad(StatusCode::INSUFFICIENT_STORAGE, "too many lifters"));
+            }
+        }
+        Ok(self.lifters.entry(key).or_insert_with(|| Lifter {
+            name: display,
+            ..Default::default()
+        }))
     }
 }
 
 /// Creates the lifter if they are not there yet; idempotent otherwise.
-pub async fn put_lifter(State(store): State<Store>, Path(name): Path<String>) -> Response {
-    let Some((key, display)) = clean_name(&name) else {
-        return bad(StatusCode::BAD_REQUEST, "bad name");
-    };
-    let mut inner = store.lock();
-    if !inner.lifters.contains_key(&key) {
-        if inner.lifters.len() >= MAX_LIFTERS {
-            return bad(StatusCode::INSUFFICIENT_STORAGE, "too many lifters");
-        }
-        inner.lifters.insert(
-            key.clone(),
-            Lifter {
-                name: display,
-                ..Default::default()
-            },
-        );
-    }
-    let name = inner.lifters[&key].name.clone();
-    drop(inner);
+pub async fn put_lifter(
+    State(store): State<Store>,
+    Extension(caller): Extension<Caller>,
+    Path((owner, name)): Path<(String, String)>,
+) -> Result<Response, Response> {
+    let (key, display) = find(&caller, EDIT, owner, &name)?;
+    let name = store.lock().lifter(key, display)?.name.clone();
     store.changed();
-    Json(serde_json::json!({ "name": name })).into_response()
+    Ok(Json(serde_json::json!({ "name": name })).into_response())
 }
 
-pub async fn delete_lifter(State(store): State<Store>, Path(name): Path<String>) -> Response {
-    let Some((key, _)) = clean_name(&name) else {
-        return bad(StatusCode::BAD_REQUEST, "bad name");
-    };
+/// Only the account's own: a coach may change a plan, not take the lifter
+/// away.
+pub async fn delete_lifter(
+    State(store): State<Store>,
+    Extension(caller): Extension<Caller>,
+    Path((owner, name)): Path<(String, String)>,
+) -> Result<Response, Response> {
+    let own = caller.account.id == owner;
+    let (key, _) = find(&caller, EDIT, owner, &name)?;
+    if !own {
+        return Err(bad(
+            StatusCode::FORBIDDEN,
+            "only the account they belong to can delete a lifter",
+        ));
+    }
     if store.lock().lifters.remove(&key).is_some() {
         store.changed();
     }
-    StatusCode::NO_CONTENT.into_response()
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Saves one lift's plan, creating the lifter if needed - which is also how a
-/// page puts back what a restart forgot.
+/// page puts back what the server lost.
 pub async fn put_plan(
     State(store): State<Store>,
-    Path((name, lift)): Path<(String, String)>,
+    Extension(caller): Extension<Caller>,
+    Path((owner, name, lift)): Path<(String, String, String)>,
     Json(plan): Json<Plan>,
-) -> Response {
-    let Some((key, display)) = clean_name(&name) else {
-        return bad(StatusCode::BAD_REQUEST, "bad name");
-    };
+) -> Result<Response, Response> {
+    let (key, display) = find(&caller, EDIT, owner, &name)?;
     let Some(lift) = Lift::parse(&lift) else {
-        return bad(
+        return Err(bad(
             StatusCode::NOT_FOUND,
             "lift must be squat, bench or deadlift",
-        );
+        ));
     };
     if let Err(msg) = plan.validate() {
-        return bad(StatusCode::UNPROCESSABLE_ENTITY, msg);
+        return Err(bad(StatusCode::UNPROCESSABLE_ENTITY, msg));
     }
     let mut inner = store.lock();
-    if !inner.lifters.contains_key(&key) && inner.lifters.len() >= MAX_LIFTERS {
-        return bad(StatusCode::INSUFFICIENT_STORAGE, "too many lifters");
-    }
-    inner.rev += 1;
-    let rev = inner.rev;
-    let lifter = inner.lifters.entry(key).or_insert_with(|| Lifter {
-        name: display,
-        ..Default::default()
-    });
+    let rev = inner.rev + 1;
+    let lifter = inner.lifter(key, display)?;
     lifter.plans.insert(lift, Saved { rev, plan });
+    inner.rev = rev;
     drop(inner);
     store.changed();
-    Json(serde_json::json!({ "rev": rev })).into_response()
+    Ok(Json(serde_json::json!({ "rev": rev })).into_response())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(name: &str) -> Key {
+        Key {
+            owner: Some("me".into()),
+            name: name.into(),
+        }
+    }
 
     fn plan() -> Plan {
         serde_json::from_str(
@@ -547,13 +656,13 @@ mod tests {
                     plan: plan(),
                 },
             );
-            inner.lifters.insert("sam smith".into(), l);
+            inner.lifters.insert(key("sam smith"), l);
         }
         first.flush();
 
         let again = Store::open(&path).unwrap();
         assert_eq!(again.boot(), boot, "same data, same boot: no page restores");
-        let (name, p) = again.plan("sam smith", Lift::Bench).unwrap();
+        let (name, p) = again.plan(&key("sam smith"), Lift::Bench).unwrap();
         assert_eq!(name, "Sam Smith");
         assert_eq!(p, plan());
         assert_eq!(again.lock().rev, 7, "revisions carry on, never reused");
@@ -562,7 +671,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         let fresh = Store::open(&path).unwrap();
         assert_ne!(fresh.boot(), boot);
-        assert!(fresh.plan("sam smith", Lift::Bench).is_none());
+        assert!(fresh.plan(&key("sam smith"), Lift::Bench).is_none());
     }
 
     #[tokio::test]
@@ -571,7 +680,7 @@ mod tests {
         let path = dir.join("plans.json");
         let store = Store::open(&path).unwrap();
         store.lock().lifters.insert(
-            "jo".into(),
+            key("jo"),
             Lifter {
                 name: "Jo".into(),
                 ..Default::default()
@@ -595,5 +704,40 @@ mod tests {
             b"{\"version\":1,\"lifters\":",
             "left alone"
         );
+    }
+
+    // The file the server wrote before there were accounts.
+    #[tokio::test]
+    async fn plans_from_before_accounts_wait_for_the_owner() {
+        let dir = crate::disk::temp_dir("plans-v1");
+        let path = dir.join("plans.json");
+        let old = serde_json::json!({
+            "version": 1, "boot": "b", "rev": 3,
+            "lifters": [
+                {"name": "Alex", "plans": {}},
+                {"name": "Sam", "plans": {"bench": {"rev": 3, "plan": plan()}}},
+            ],
+        });
+        std::fs::write(&path, old.to_string()).unwrap();
+        let store = Store::open(&path).unwrap();
+        assert!(store.plan(&key("sam"), Lift::Bench).is_none());
+        // Still nobody's after a restart that nobody signed in before.
+        store.flush();
+        let store = Store::open(&path).unwrap();
+        assert!(store.claim("me"));
+        assert_eq!(store.plan(&key("sam"), Lift::Bench).unwrap().1, plan());
+        assert!(!store.claim("somebody else"), "claimed once");
+        store.flush();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.lock().lifters.len(), 2);
+        assert!(store.plan(&key("sam"), Lift::Bench).is_some());
+    }
+
+    #[test]
+    fn a_newer_file_is_refused() {
+        let dir = crate::disk::temp_dir("plans-v3");
+        let path = dir.join("plans.json");
+        std::fs::write(&path, r#"{"version":3,"boot":"b","rev":0,"lifters":[]}"#).unwrap();
+        assert!(Store::open(&path).is_err());
     }
 }

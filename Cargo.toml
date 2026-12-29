@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 # Logging, traces, metrics, profiling and serving, in the shape the homelab
 # dashboards and alerts read.
-homelab = { git = "https://github.com/jchevertonwynne/homelab-rs", tag = "v0.5.0" }
+homelab = { git = "https://github.com/jchevertonwynne/homelab-rs", rev = "871c194f91f433f87c7a210e35a1034a8da3ad8d", features = ["account"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tracing = "0.1"
@@ -28,12 +28,18 @@ sha2-push = { package = "sha2", version = "0.11" }
 base64 = "0.23"
 # ring rather than aws-lc-rs, which would want cmake to cross-compile.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+url = { version = "2", features = ["serde"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+
+[lints.clippy]
+# Handlers return the refusal itself as Err(Response), the usual axum early
+# return.
+result_large_err = "allow"
 
 [profile.release]
 # The symbol table stays: the heap profile names functions from it, and a

@@ -5,11 +5,18 @@
 // item may override the default gap, which is the time from starting that item
 // to starting whatever comes after it.
 //
-// Plans belong to a lifter and a lift (squat, bench, deadlift) and are saved to
-// the server, in memory, so any device can open them - a coach sets them up,
-// the lifter watches the countdown. The server forgets everything on a restart
-// or a deploy, so this page also keeps a copy of every plan it has seen in
-// localStorage, and puts back any the server has lost.
+// Plans belong to a lifter and a lift (squat, bench, deadlift). Where they are
+// kept depends on whether anyone is signed in:
+//
+// - Signed out, they live in this browser's localStorage and nowhere else, and
+//   the page asks the server for nothing.
+// - Signed in, each lifter belongs to an account and is saved to the server, so
+//   any device can open them - a coach sets them up, the lifter watches the
+//   countdown. This page also keeps a copy of every plan it has seen, for when
+//   the phone is offline, and puts back any the server has lost.
+//
+// A lifter is named by { owner, name }: owner is the account's id, or null for
+// one kept on this phone.
 "use strict";
 
 const MINUTE = 60 * 1000;
@@ -18,8 +25,16 @@ const LIFT_NAMES = { squat: "Squat", bench: "Bench", deadlift: "Deadlift" };
 const POLL_MS = 10 * 1000;
 const SAVE_DELAY_MS = 400;
 
-const CACHE_KEY = "warmups.plans.v2"; // { "<lifter key>": { name, plans: { lift: plan } } }
-const CURRENT_KEY = "warmups.current.v2"; // { name, lift }
+// This phone's own lifters: { "<lifter key>": { name, plans: { lift: plan } } }.
+// The name is from when it held copies of the server's, before there were
+// accounts; those copies still have a `boot`.
+const LOCAL_KEY = "warmups.plans.v2";
+// Copies of what is on the server, for the account they were seen by:
+// { account: { id, name }, lifters: { "<owner>/<lifter key>":
+//   { owner, name, edit, plans, boot, unsaved: { lift: rev } } } }
+const ACCOUNT_KEY = "warmups.account.v3";
+const CURRENT_KEY = "warmups.current.v2"; // { owner, name, lift }
+const OFFERED_KEY = "warmups.offered.v1"; // local lifters not to offer to add again
 const LEGACY_KEY = "warmups.v1"; // the single list from before lifters existed
 
 // ------------------------------------------------------------- new plans
@@ -162,38 +177,56 @@ function readJSON(key, fallback) {
 function writeJSON(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+    return true;
   } catch (_) {
-    // Private browsing can refuse writes; the server copy still works.
+    return false; // Private browsing can refuse writes.
+  }
+}
+function forget(key) {
+  try {
+    localStorage.removeItem(key);
+  } catch (_) {
+    // Then there was nothing in it either.
   }
 }
 
-function cached(name) {
-  return readJSON(CACHE_KEY, {})[lifterKey(name)];
+const entryKey = (l) => (l.owner ? `${l.owner}/${lifterKey(l.name)}` : lifterKey(l.name));
+
+// Every copy held for the lifters on the server, or every lifter of this
+// phone's own.
+function copies(owner) {
+  return owner ? readJSON(ACCOUNT_KEY, {}).lifters || {} : readJSON(LOCAL_KEY, {});
 }
-function cachePlan(name, lift, wire) {
-  const all = readJSON(CACHE_KEY, {});
-  const entry = (all[lifterKey(name)] ??= { name, plans: {} });
-  entry.name = name;
-  entry.plans[lift] = wire;
-  writeJSON(CACHE_KEY, all);
+function writeCopies(owner, all) {
+  return owner ? writeJSON(ACCOUNT_KEY, { account: me, lifters: all }) : writeJSON(LOCAL_KEY, all);
+}
+function cached(l) {
+  return copies(l.owner)[entryKey(l)];
+}
+// Whether the change was kept, which for a local lifter is whether it is saved.
+function updateCopy(l, change) {
+  const all = copies(l.owner);
+  const entry = (all[entryKey(l)] ??= { owner: l.owner ?? undefined, name: l.name, plans: {} });
+  entry.name = l.name;
+  change(entry);
+  return writeCopies(l.owner, all);
 }
 // Records that the server run `boot` had this lifter. If that same run later
 // says they are missing, they were deleted rather than forgotten.
-function markSeen(name) {
-  if (!serverBoot) return;
-  const all = readJSON(CACHE_KEY, {});
-  const entry = (all[lifterKey(name)] ??= { name, plans: {} });
-  entry.boot = serverBoot;
-  writeJSON(CACHE_KEY, all);
+function markSeen(l, edit) {
+  updateCopy(l, (e) => {
+    if (serverBoot) e.boot = serverBoot;
+    if (edit !== undefined) e.edit = edit;
+  });
 }
-function deletedHere(name) {
-  const boot = cached(name)?.boot;
+function deletedHere(l) {
+  const boot = cached(l)?.boot;
   return !!boot && boot === serverBoot;
 }
-function uncache(name) {
-  const all = readJSON(CACHE_KEY, {});
-  delete all[lifterKey(name)];
-  writeJSON(CACHE_KEY, all);
+function uncache(l) {
+  const all = copies(l.owner);
+  delete all[entryKey(l)];
+  writeCopies(l.owner, all);
 }
 
 // The page before lifters kept one list. It becomes the first lifter's squat
@@ -201,11 +234,7 @@ function uncache(name) {
 function takeLegacy() {
   const old = readJSON(LEGACY_KEY, null);
   if (!old || !Array.isArray(old.items)) return null;
-  try {
-    localStorage.removeItem(LEGACY_KEY);
-  } catch (_) {
-    // Nothing to do; worst case it is offered again.
-  }
+  forget(LEGACY_KEY);
   return {
     eta: old.eta,
     gap: str(old.gap),
@@ -220,6 +249,7 @@ function takeLegacy() {
 // ------------------------------------------------------------------ server
 
 const enc = encodeURIComponent;
+const lifterPath = (l) => `/api/lifters/${enc(l.owner)}/${enc(l.name)}`;
 let serverBoot = null; // which set of plans the server holds; new if it lost them
 let serverPush = null; // which push key subscriptions must be made against
 
@@ -231,6 +261,8 @@ async function api(method, path, body) {
   });
   serverBoot = res.headers.get("X-Warmups-Boot") || serverBoot;
   serverPush = res.headers.get("X-Warmups-Push") || serverPush;
+  if (res.status === 401) setExpired(true);
+  else if (res.ok) setExpired(false);
   if (res.status === 404 && method === "GET") return null;
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -239,7 +271,7 @@ async function api(method, path, body) {
     } catch (_) {
       // Not JSON; the status will do.
     }
-    throw new Error(msg);
+    throw Object.assign(new Error(msg), { status: res.status });
   }
   return res.status === 204 ? null : res.json();
 }
@@ -316,8 +348,11 @@ function label(item) {
 
 const $ = (id) => document.getElementById(id);
 
-let lifters = []; // [{ name, lifts }] as the server last listed them
-let current = null; // { name, lift } or null
+let me = null; // { id, name } of the account signed in, or null
+let accountsUrl = null; // the accounts site, or null when there is none
+let expired = false; // `me` was signed in, and the server says no longer
+let lifters = []; // [{ owner, owner_name, edit, name, lifts }], as last listed
+let current = null; // { owner, name, lift, edit } or null
 let plan = null; // the open plan, as the inputs hold it
 let rev = 0; // the server's revision of the open plan; 0 when it has none
 let saveTimer = null;
@@ -335,13 +370,25 @@ function setSync(text, error = false) {
 function edited() {
   dirty = true;
   const wire = toWire(plan);
-  if (wire && current) cachePlan(current.name, current.lift, wire);
+  if (wire && current) keep(wire);
   clearTimeout(saveTimer);
   saveTimer = setTimeout(save, SAVE_DELAY_MS);
   setSync("Saving…");
   renderCaffeinePin();
   renderSchedule();
   renderPlates();
+}
+
+// Keeps the open plan on this phone, noting which of the server's revisions it
+// was made from, so that closing the page before it is saved loses nothing.
+let kept = true;
+function keep(wire) {
+  const { lift } = current;
+  kept = updateCopy(current, (e) => {
+    e.plans[lift] = wire;
+    if (current.owner) (e.unsaved ??= {})[lift] = rev;
+    else delete e.boot; // Changed here, so no longer a copy of the server's.
+  });
 }
 
 async function save() {
@@ -353,17 +400,38 @@ async function save() {
     setSync("Set the platform time to save.", true);
     return;
   }
-  const { name, lift } = current;
+  const { owner, name, lift } = current;
   dirty = false;
-  saving = api("PUT", `/api/lifters/${enc(name)}/${lift}`, wire)
+  if (!owner) {
+    if (kept) setSync(`Saved on this phone · ${name} · ${LIFT_NAMES[lift]}`);
+    else setSync("This browser won't keep plans, so they'll be gone when you close the page.", true);
+    return;
+  }
+  const l = { owner, name };
+  saving = api("PUT", `${lifterPath(l)}/${lift}`, wire)
     .then((r) => {
-      markSeen(name);
-      if (current && current.name === name && current.lift === lift) rev = r.rev;
+      markSeen(l);
+      const open = current && entryKey(current) === entryKey(l) && current.lift === lift;
+      if (open) rev = r.rev;
+      updateCopy(l, (e) => {
+        // Typed into again meanwhile: still unsaved, but now on top of this.
+        if (open && dirty) e.unsaved = { ...e.unsaved, [lift]: r.rev };
+        else if (e.unsaved) delete e.unsaved[lift];
+      });
       setSync(`Saved · ${name} · ${LIFT_NAMES[lift]}`);
     })
     .catch((e) => {
+      if (e.status === 403 || e.status === 404) {
+        // Not ours to change any more; the next poll finds out what is left.
+        updateCopy(l, (c) => c.unsaved && delete c.unsaved[lift]);
+        setSync(`Not saved: ${name} isn't shared with you to edit any more.`, true);
+        return;
+      }
       dirty = true;
-      setSync(`Not saved (${e.message}) — kept on this phone, will retry.`, true);
+      setSync(
+        expired ? "Not saved: you've been signed out. It's kept on this phone until you sign in again." : `Not saved (${e.message}) — kept on this phone, will retry.`,
+        true,
+      );
     })
     .finally(() => {
       saving = null;
@@ -380,92 +448,126 @@ async function flush() {
 // ---------------------------------------------------------------- loading
 
 async function refreshLifters() {
-  try {
-    lifters = (await api("GET", "/api/lifters")) || [];
-  } catch (_) {
-    return; // Keep the last list; the sync line says what is wrong.
+  const listed = (e) => ({ ...e, owner: e.owner ?? null, edit: e.owner ? !!e.edit : true });
+  if (me) {
+    try {
+      lifters = (await api("GET", "/api/lifters")) || [];
+    } catch (_) {
+      // Keep the last list, or what this phone remembers of it; the sync line
+      // says what is wrong.
+      if (!lifters.length) lifters = Object.values(copies(me.id)).map(listed);
+    }
+  } else {
+    lifters = Object.values(copies(null)).map(listed);
   }
   renderLifters();
 }
 
 // Puts back every plan this phone holds for a lifter that the server does not
-// - after a restart, all of them.
-async function restore(name, serverPlans) {
-  const mine = cached(name);
+// - after it has lost its data, all of them.
+async function restore(l, serverPlans) {
+  const mine = cached(l);
   if (!mine) return serverPlans;
   const plans = { ...serverPlans };
   for (const lift of LIFTS) {
     if (plans[lift] || !mine.plans[lift]) continue;
     try {
-      const r = await api("PUT", `/api/lifters/${enc(name)}/${lift}`, mine.plans[lift]);
+      const r = await api("PUT", `${lifterPath(l)}/${lift}`, mine.plans[lift]);
       plans[lift] = { rev: r.rev, plan: mine.plans[lift] };
-      markSeen(name);
+      markSeen(l);
     } catch (_) {
-      // Offline; the local copy is still shown below.
+      // Offline, or theirs to look at only; the local copy is still shown.
     }
   }
   return plans;
 }
 
-async function open(name, lift) {
+async function open(l, lift) {
   await flush();
-  current = { name, lift };
-  writeJSON(CURRENT_KEY, current);
+  const { owner, name } = l;
+  const copy = cached(l);
+  current = { owner, name, lift, edit: owner ? (copy?.edit ?? owner === me?.id) : true };
+  writeJSON(CURRENT_KEY, { owner, name, lift });
   const url = new URL(location.href);
+  if (owner) url.searchParams.set("account", owner);
+  else url.searchParams.delete("account");
   url.searchParams.set("lifter", name);
   url.searchParams.set("lift", lift);
   history.replaceState(null, "", url);
 
-  setSync("Loading…");
   let plans = {};
   let online = true;
-  try {
-    const lifter = await api("GET", `/api/lifters/${enc(name)}`);
-    if (!lifter && deletedHere(name)) {
-      closeLifter(`${cached(name)?.name || name} was deleted.`);
-      return;
+  if (owner) {
+    setSync("Loading…");
+    try {
+      const lifter = await api("GET", lifterPath(l));
+      if (!lifter && (deletedHere(l) || !copy)) {
+        if (isOpen(l, lift)) closeLifter(gone(copy?.name || name, owner));
+        return;
+      }
+      if (lifter) markSeen({ owner, name: lifter.name }, lifter.edit);
+      plans = lifter?.edit === false ? lifter.plans : await restore(l, lifter ? lifter.plans : {});
+      if (lifter && isOpen(l, lift)) {
+        current.name = lifter.name;
+        current.edit = lifter.edit;
+      }
+    } catch (_) {
+      online = false;
     }
-    if (lifter) markSeen(lifter.name);
-    plans = await restore(name, lifter ? lifter.plans : {});
-    if (lifter) current.name = lifter.name;
-  } catch (_) {
-    online = false;
+    // The user may have switched again while that was in flight.
+    if (!isOpen(l, lift)) return;
   }
-  // The user may have switched again while that was in flight.
-  if (!current || current.lift !== lift || lifterKey(current.name) !== lifterKey(name)) return;
 
   const saved = plans[lift];
-  const mine = cached(name)?.plans?.[lift];
+  const mine = cached(l);
+  const own = mine?.plans?.[lift];
+  // Typed here and never saved, and nobody has changed it since.
+  const unsaved = own && current.edit && mine.unsaved?.[lift] !== undefined && mine.unsaved[lift] === (saved?.rev ?? 0);
   dirty = false;
-  if (saved) {
+  if (saved && !unsaved) {
     plan = fromWire(saved.plan);
     rev = saved.rev;
-  } else if (mine) {
-    plan = fromWire(mine);
-    rev = 0;
+    updateCopy(l, (e) => {
+      e.plans[lift] = saved.plan;
+      if (e.unsaved) delete e.unsaved[lift];
+    });
+  } else if (own) {
+    plan = fromWire(own);
+    // Offline, what this was made from is still what it was made from.
+    rev = saved?.rev ?? mine.unsaved?.[lift] ?? 0;
   } else {
     // A new plan starts empty, in whichever unit this lifter uses.
-    const unit = Object.values(plans)[0]?.plan?.unit || plan?.unit || "kg";
+    const unit = Object.values(plans)[0]?.plan?.unit || Object.values(mine?.plans || {})[0]?.unit || plan?.unit || "kg";
     plan = blankPlan(unit);
     rev = 0;
   }
-  setSync(
-    online
-      ? saved
-        ? `Saved · ${current.name} · ${LIFT_NAMES[lift]}`
-        : `${current.name} · ${LIFT_NAMES[lift]} — new plan; add warm-ups to save.`
-      : "Offline — showing this phone's copy.",
-    !online,
-  );
+  const where = `${current.name} · ${LIFT_NAMES[lift]}`;
+  if (expired) setSync("You've been signed out. This is this phone's copy.", true);
+  else if (!online) setSync("Offline — showing this phone's copy.", true);
+  else if (!owner) setSync(own ? `Saved on this phone · ${where}` : `${where} — new plan; add warm-ups to save.`);
+  else if (!current.edit) setSync(saved ? `${where} — you can look but not edit.` : `${where} — nothing planned yet.`);
+  else setSync(saved ? `Saved · ${where}` : `${where} — new plan; add warm-ups to save.`);
   renderPlan();
   refreshLifters();
+  if (unsaved && online) {
+    dirty = true;
+    save();
+  }
   if (online) notifyFollow();
+}
+
+function isOpen(l, lift) {
+  return !!current && current.lift === lift && entryKey(current) === entryKey(l);
+}
+function gone(name, owner) {
+  return owner === me?.id ? `${name} was deleted.` : `${name} was deleted, or isn't shared with you any more.`;
 }
 
 // Another device may be editing the same plan. Its changes are taken only
 // when this page has nothing unsaved and nobody is typing into it.
 async function poll() {
-  if (!current || saving || saveTimer) return;
+  if (!current?.owner || saving || saveTimer) return;
+  const at = { ...current };
   const notify = readJSON(NOTIFY_KEY, {});
   // The server's push key changed (it lost push.json, or has no disk):
   // this phone's subscription is dead, so make a new one.
@@ -476,23 +578,28 @@ async function poll() {
   }
   if (document.querySelector("#plan :focus")) return;
   try {
-    const lifter = await api("GET", `/api/lifters/${enc(current.name)}`);
+    const lifter = await api("GET", lifterPath(at));
+    if (!isOpen(at, at.lift)) return;
     if (!lifter) {
-      if (deletedHere(current.name)) {
-        closeLifter(`${current.name} was deleted on another device.`);
+      if (deletedHere(at)) {
+        closeLifter(gone(at.name, at.owner));
       } else {
-        // The server restarted and forgot them: put this phone's copy back.
-        await restore(current.name, {});
+        // The server lost its data: put this phone's copy back.
+        await restore(at, {});
         refreshLifters();
       }
       return;
     }
-    markSeen(lifter.name);
-    const saved = lifter.plans[current.lift];
+    markSeen({ owner: at.owner, name: lifter.name }, lifter.edit);
+    if (lifter.edit !== current.edit) {
+      current.edit = lifter.edit;
+      renderPlan();
+    }
+    const saved = lifter.plans[at.lift];
     if (saved && saved.rev > rev && !dirty && !saveTimer && !saving) {
       plan = fromWire(saved.plan);
       rev = saved.rev;
-      cachePlan(current.name, current.lift, saved.plan);
+      updateCopy(at, (e) => (e.plans[at.lift] = saved.plan));
       renderPlan();
       setSync(`Updated from another device · ${hhmm(new Date())}`);
     }
@@ -503,19 +610,39 @@ async function poll() {
 
 // ------------------------------------------------------------------ render
 
+let choices = []; // the lifters in the drop-down, by its values
+
 function renderLifters() {
   const sel = $("lifter");
-  const names = lifters.map((l) => l.name);
-  if (current && !names.some((n) => lifterKey(n) === lifterKey(current.name))) {
-    names.push(current.name); // Being restored, or offline: still show it.
+  choices = [...lifters];
+  if (current && !choices.some((l) => entryKey(l) === entryKey(current))) {
+    choices.push({ ...current }); // Being restored, or offline: still show it.
   }
-  names.sort((a, b) => a.localeCompare(b));
-  const opts = [new Option("Choose a lifter…", "")];
-  for (const n of names) opts.push(new Option(n, n));
-  sel.replaceChildren(...opts);
-  sel.value = current ? names.find((n) => lifterKey(n) === lifterKey(current.name)) || "" : "";
+  const mine = (l) => !l.owner || l.owner === me?.id;
+  choices.sort((a, b) => mine(b) - mine(a) || a.name.localeCompare(b.name));
+  const groups = new Map();
+  choices.forEach((l, i) => {
+    const key = mine(l) ? "" : l.owner;
+    if (!groups.has(key)) groups.set(key, { label: `Shared by ${l.owner_name || "someone else"}`, options: [] });
+    groups.get(key).options.push(new Option(l.name, String(i)));
+  });
+  const nodes = [new Option("Choose a lifter…", "")];
+  for (const [key, g] of groups) {
+    if (!key) {
+      nodes.push(...g.options);
+      continue;
+    }
+    const group = document.createElement("optgroup");
+    group.label = g.label;
+    group.append(...g.options);
+    nodes.push(group);
+  }
+  sel.replaceChildren(...nodes);
+  sel.value = current ? String(choices.findIndex((l) => entryKey(l) === entryKey(current))) : "";
 
-  $("delete-lifter").hidden = !current;
+  $("delete-lifter").hidden = !current || !mine(current);
+  $("edit").disabled = !!current && !current.edit;
+  renderAccount();
   renderNotify();
   $("lifts").hidden = !current;
   $("empty").hidden = !!current;
@@ -978,9 +1105,11 @@ function bytesToB64(buf) {
 function renderNotify() {
   const field = $("notify-field");
   const hint = $("notify-hint");
-  if (!current) {
+  if (!current?.owner) {
     field.hidden = true;
-    hint.hidden = true;
+    // The server can only watch a plan it has.
+    hint.hidden = !current || !accountsUrl;
+    if (!hint.hidden) hint.textContent = "Sign in to get a notification when each warm-up is due.";
     return;
   }
   if (!notifySupported()) {
@@ -1004,7 +1133,7 @@ function renderNotify() {
 
 // Subscribes (or re-points) this phone at the open lifter and lift.
 async function notifyOn({ ask }) {
-  if (!current || !notifySupported()) return false;
+  if (!current?.owner || !notifySupported()) return false;
   let perm = Notification.permission;
   if (perm === "default" && ask) perm = await Notification.requestPermission();
   if (perm !== "granted") {
@@ -1025,6 +1154,7 @@ async function notifyOn({ ask }) {
     sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(key) });
     await api("PUT", "/api/push", {
       subscription: sub.toJSON(),
+      owner: current.owner,
       lifter: current.name,
       lift: current.lift,
       tzOffset: -new Date().getTimezoneOffset(),
@@ -1062,7 +1192,7 @@ async function notifyOff() {
 // After switching lifter or lift, or when the server has restarted.
 function notifyFollow() {
   const state = readJSON(NOTIFY_KEY, {});
-  if (state.on && current) notifyOn({ ask: false });
+  if (state.on && current?.owner) notifyOn({ ask: false });
   renderNotify();
 }
 
@@ -1091,18 +1221,25 @@ async function addLifter() {
     alert("A name needs 1 to 40 characters.");
     return;
   }
+  const l = { owner: me?.id ?? null, name };
   try {
-    const r = await api("PUT", `/api/lifters/${enc(name)}`);
-    markSeen(r.name);
-    const legacy = !Object.keys(cached(r.name)?.plans || {}).length && takeLegacy();
-    if (legacy) {
-      const wire = toWire(legacy);
-      if (wire) {
-        cachePlan(r.name, "squat", wire);
-        await api("PUT", `/api/lifters/${enc(r.name)}/squat`, wire).catch(() => {});
-      }
+    if (l.owner) {
+      l.name = (await api("PUT", lifterPath(l))).name;
+      markSeen(l, true);
+    } else {
+      l.name = cached(l)?.name || name;
+      if (!updateCopy(l, () => {})) throw new Error("this browser won't keep plans");
     }
-    await open(r.name, "squat");
+    const legacy = !Object.keys(cached(l)?.plans || {}).length && takeLegacy();
+    const wire = legacy && toWire(legacy);
+    if (wire) {
+      // As if typed and not yet saved, so opening it saves it.
+      updateCopy(l, (e) => {
+        e.plans.squat = wire;
+        if (l.owner) e.unsaved = { squat: 0 };
+      });
+    }
+    await open(l, "squat");
   } catch (e) {
     alert(`Could not add ${name}: ${e.message}`);
   }
@@ -1110,13 +1247,13 @@ async function addLifter() {
 
 async function deleteLifter() {
   if (!current) return;
-  const name = current.name;
-  if (!confirm(`Delete ${name} and all three plans, on every device?`)) return;
+  const { owner, name } = current;
+  if (!confirm(`Delete ${name} and all three plans, ${owner ? "on every device" : "from this phone"}?`)) return;
   clearTimeout(saveTimer);
   saveTimer = null;
   dirty = false;
   try {
-    await api("DELETE", `/api/lifters/${enc(name)}`);
+    if (owner) await api("DELETE", lifterPath({ owner, name }));
   } catch (e) {
     alert(`Could not delete ${name}: ${e.message}`);
     return;
@@ -1130,7 +1267,7 @@ function closeLifter(message) {
   clearTimeout(saveTimer);
   saveTimer = null;
   dirty = false;
-  if (current) uncache(current.name);
+  if (current) uncache(current);
   current = null;
   plan = null;
   writeJSON(CURRENT_KEY, null);
@@ -1141,16 +1278,165 @@ function closeLifter(message) {
   refreshLifters();
 }
 
+// ---------------------------------------------------------------- account
+
+// Works out whose plans to show. Without an answer - offline, or accounts is
+// down - it is whoever it last was, from this phone's copies.
+async function whoAmI() {
+  const last = readJSON(ACCOUNT_KEY, null)?.account || null;
+  try {
+    const r = await api("GET", "/api/me");
+    accountsUrl = r.accounts;
+    if (r.account) {
+      // Somebody else's phone now, so not the last person's plans.
+      if (last && last.id !== r.account.id) forget(ACCOUNT_KEY);
+      me = r.account;
+      writeCopies(me.id, copies(me.id));
+    } else {
+      me = last;
+      expired = !!last;
+    }
+  } catch (_) {
+    me = last;
+  }
+}
+
+function setExpired(value) {
+  // Only somebody who was signed in can have been signed out.
+  if (value === expired || !me) return;
+  expired = value;
+  renderAccount();
+}
+
+function renderAccount() {
+  $("account").hidden = !me && !accountsUrl;
+  $("account-text").textContent = !me
+    ? "Your plans are kept on this phone only. Sign in to use them on any device and share them with a coach."
+    : expired
+      ? `${me.name}, you've been signed out.`
+      : `Signed in as ${me.name}`;
+  $("sign-in").hidden = !!me && !expired;
+  $("sign-out").hidden = !me;
+  $("sharing").hidden = !me || expired || !accountsUrl;
+  if (accountsUrl) $("sharing").href = accountsUrl;
+  renderOffer();
+}
+
+// Lifters on this phone that the account does not have. A copy from before
+// there were accounts is not offered when the account has that lifter: it is
+// the same one. One made here while signed out is, under another name.
+function offerable() {
+  if (!me || expired) return [];
+  const taken = new Set(lifters.filter((l) => l.owner === me.id).map((l) => lifterKey(l.name)));
+  const declined = readJSON(OFFERED_KEY, []);
+  return Object.entries(copies(null))
+    .filter(([key, e]) => Object.keys(e.plans).length && !declined.includes(key) && !(taken.has(key) && e.boot))
+    .map(([key, e]) => ({ key, plans: e.plans, name: e.name, as: taken.has(key) ? `${e.name.slice(0, 27).trim()} (this phone)` : e.name }));
+}
+
+let listed = false; // the account's lifters have been fetched, so can be compared
+function renderOffer() {
+  const found = listed ? offerable() : [];
+  $("offer").hidden = !found.length;
+  $("offer-text").textContent = `This phone has plans that aren't on your account: ${found.map((l) => l.name).join(", ")}.`;
+}
+
+async function acceptOffer() {
+  $("offer-add").disabled = true;
+  let first = null;
+  try {
+    for (const { key, plans, name, as } of offerable()) {
+      const l = { owner: me.id, name: as };
+      for (const lift of LIFTS) {
+        if (plans[lift]) await api("PUT", `${lifterPath(l)}/${lift}`, plans[lift]);
+      }
+      markSeen(l, true);
+      uncache({ owner: null, name: key });
+      first ??= { l, lift: LIFTS.find((lift) => plans[lift]), name };
+    }
+  } catch (e) {
+    setSync(`Couldn't add them all (${e.message}). The rest are still on this phone.`, true);
+  }
+  $("offer-add").disabled = false;
+  if (first && !current) await open(first.l, first.lift);
+  else await refreshLifters();
+}
+
+function declineOffer() {
+  writeJSON(OFFERED_KEY, [...readJSON(OFFERED_KEY, []), ...offerable().map((l) => l.key)]);
+  renderOffer();
+}
+
+// Leaves nothing of the account's on the phone.
+async function signOut(e) {
+  e.preventDefault();
+  const form = e.currentTarget;
+  await flush();
+  if (dirty && !confirm("Your last changes haven't been saved, and signing out will lose them. Sign out anyway?")) return;
+  if (readJSON(NOTIFY_KEY, {}).on) await notifyOff();
+  dirty = false;
+  current = null;
+  forget(ACCOUNT_KEY);
+  forget(CURRENT_KEY);
+  form.submit();
+}
+
+function wireAccount() {
+  $("sign-in").addEventListener("click", async () => {
+    await flush();
+    // Back to this very plan, a link somebody sent included.
+    location.href = `/auth/login?next=${enc(location.pathname + location.search)}`;
+  });
+  $("sign-out").addEventListener("submit", signOut);
+  $("offer-add").addEventListener("click", acceptOffer);
+  $("offer-no").addEventListener("click", declineOffer);
+}
+
+// The lifter to start on: the one in the link, or the last one opened here.
+function startWith(q, last) {
+  const name = (q.get("lifter") || last?.name || "").trim();
+  if (!name) return null;
+  const owner = q.get("lifter") ? q.get("account") : last?.owner;
+  if (!me) return { owner: owner || null, name };
+  if (owner) return { owner, name };
+  // From before accounts, or before signing in: whichever has that name.
+  const same = lifters.filter((l) => lifterKey(l.name) === lifterKey(name));
+  return same.find((l) => l.owner === me.id) || same[0] || null;
+}
+
+async function start() {
+  await whoAmI();
+  renderAccount();
+  await refreshLifters();
+  listed = true;
+  renderOffer();
+  const q = new URLSearchParams(location.search);
+  const last = readJSON(CURRENT_KEY, null);
+  const lift = LIFTS.includes(q.get("lift")) ? q.get("lift") : LIFTS.includes(last?.lift) ? last.lift : "squat";
+  const l = startWith(q, last);
+  $("add-lifter").disabled = false;
+  if (current) return;
+  if (!l) {
+    // One still on this phone is in the offer to add it.
+    const here = !q.get("account") && cached({ owner: null, name: q.get("lifter") || "" });
+    if (q.get("lifter") && !here) setSync(`${q.get("lifter")} isn't on your account or shared with you.`, true);
+  } else if (me || (!l.owner && cached(l))) {
+    await open({ owner: l.owner, name: l.name }, lift);
+  } else if (l.owner && q.get("lifter")) {
+    setSync(`Sign in to open ${l.name}'s plans.`);
+  }
+}
+
 function init() {
   $("lifter").addEventListener("change", (e) => {
-    const name = e.target.value;
-    if (name) open(name, current?.lift || "squat");
+    const l = choices[Number(e.target.value)];
+    if (e.target.value !== "" && l) open({ owner: l.owner, name: l.name }, current?.lift || "squat");
   });
   $("add-lifter").addEventListener("click", addLifter);
   $("delete-lifter").addEventListener("click", deleteLifter);
   document.querySelectorAll("[data-lift]").forEach((b) =>
     b.addEventListener("click", () => {
-      if (current && b.dataset.lift !== current.lift) open(current.name, b.dataset.lift);
+      if (current && b.dataset.lift !== current.lift) open({ owner: current.owner, name: current.name }, b.dataset.lift);
     }),
   );
 
@@ -1235,15 +1521,8 @@ function init() {
   wirePlates();
   wireAttempts();
   wireNotify();
-
-  // A link with ?lifter=&lift= opens that plan; otherwise the last one opened
-  // on this phone.
-  const q = new URLSearchParams(location.search);
-  const last = readJSON(CURRENT_KEY, null);
-  const name = (q.get("lifter") || last?.name || "").trim();
-  const lift = LIFTS.includes(q.get("lift")) ? q.get("lift") : LIFTS.includes(last?.lift) ? last.lift : "squat";
-  if (name) open(name, lift);
-  else refreshLifters();
+  wireAccount();
+  start();
 
   // Aligned to the second, so the clock and countdowns tick together.
   const tick = () => {

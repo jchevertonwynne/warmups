@@ -18,6 +18,15 @@
   </header>
 
   <main>
+    <section class="account" id="account" hidden>
+      <span id="account-text"></span>
+      <span class="account-actions">
+        <button type="button" id="sign-in" hidden>Sign in</button>
+        <a id="sharing" hidden>Sharing</a>
+        <form id="sign-out" method="post" action="/auth/logout" hidden><button>Sign out</button></form>
+      </span>
+    </section>
+
     <section class="card who">
       <div class="row lifter-row">
         <label class="field">
@@ -26,7 +35,7 @@
             <option value="">Choose a lifter…</option>
           </select>
         </label>
-        <button type="button" id="add-lifter">+ New</button>
+        <button type="button" id="add-lifter" disabled>+ New</button>
         <button type="button" id="delete-lifter" class="danger" hidden>Delete</button>
       </div>
       <div class="tabs" role="group" aria-label="Lift" id="lifts" hidden>
@@ -42,9 +51,16 @@
       <p class="sync" id="sync" aria-live="polite"></p>
     </section>
 
+    <section class="card offer" id="offer" hidden>
+      <p id="offer-text"></p>
+      <div class="add">
+        <button type="button" id="offer-add">Add to my account</button>
+        <button type="button" id="offer-no">Leave them here</button>
+      </div>
+    </section>
+
     <section class="card empty" id="empty">
-      <p>Add yourself with <strong>+ New</strong>, or pick your name if it's already there. Each lifter gets a separate warm-up plan for squat, bench and deadlift.</p>
-      <p class="hint">There's no login: anyone with this link can see and edit any lifter. This phone also keeps a copy of the plans it opens.</p>
+      <p>Add yourself with <strong>+ New</strong>, or pick a lifter if they're already there. Each lifter gets a separate warm-up plan for squat, bench and deadlift.</p>
     </section>
 
     <div id="plan" hidden>
@@ -60,6 +76,7 @@
       <h2>Schedule</h2>
       <ol class="schedule" id="schedule"></ol>
       <p class="summary" id="summary"></p>
+      <button type="button" id="wake" aria-pressed="false">Keep screen on</button>
     </section>
 
     <details class="card plates" id="plates">
@@ -87,6 +104,8 @@
       <p class="plate-result" id="plate-result"></p>
     </details>
 
+    <!-- Disabled as one for someone who may only look. -->
+    <fieldset id="edit">
     <section class="card">
       <h2>Platform</h2>
       <div class="row">
@@ -142,10 +161,10 @@
             <option value="lb">lb</option>
           </select>
         </label>
-        <button type="button" id="wake" aria-pressed="false">Keep screen on</button>
         <button type="button" id="reset" class="danger">Clear warm-ups</button>
       </div>
     </section>
+    </fieldset>
     </div>
   </main>
 

@@ -2,25 +2,29 @@
 //!
 //! The page is three static files compiled into the binary, and all the
 //! timing logic runs in the browser (static/app.js). The server's one job
-//! beyond serving them is the plans: each lifter's warm-ups for squat, bench
-//! and deadlift, held in memory so any device can open them (src/plans.rs).
+//! beyond serving them is the plans of people with an account: each lifter's
+//! warm-ups for squat, bench and deadlift, held in memory so any device can
+//! open them (src/plans.rs). Everyone else's stay in their browser.
 //! With --data-dir they are saved to disk too (src/disk.rs).
 
-mod auth;
 mod disk;
 mod plans;
 mod push;
+mod who;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
 
+use anyhow::Context as _;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use clap::Parser;
-use homelab::access::Allowlist;
+use homelab::account::{Accounts, Config};
+use url::Url;
+use who::Who;
 
 /// What this app calls itself to Tempo, Pyroscope and the homelab dashboard.
 /// Read from Cargo.toml rather than written out, because scripts/create-app.sh
@@ -43,17 +47,26 @@ struct Args {
     /// Directory to keep plans.json and push.json in, so they survive a
     /// restart. Without it everything is held in memory only.
     #[arg(long)]
-    data_dir: Option<std::path::PathBuf>,
-    /// Comma-separated addresses this hostname's Cloudflare Access policy
-    /// admits; anyone else is refused. Required unless --dev-user is set. Also
-    /// read from the environment, so the Deployment can set it before an image
-    /// that knows it is running: an unknown flag stops the pod, an unknown
-    /// variable does not.
-    #[arg(long, env = "ALLOWED_EMAILS", default_value = "")]
-    allowed_emails: String,
-    /// Email to assume when no Access header is present. Local development only.
-    #[arg(long, default_value = "")]
-    dev_user: String,
+    data_dir: Option<PathBuf>,
+    // The four settings for accounts are read from the environment too, and are
+    // set that way in the cluster, so that the homelab repo can set them before
+    // the image that knows them is running: an unknown flag stops the pod, an
+    // unknown variable does not.
+    /// Where this app is reached, https://pl.example.com.
+    #[arg(long, env = "PUBLIC_URL")]
+    public_url: Option<Url>,
+    /// The accounts service's public site.
+    #[arg(long, env = "ACCOUNTS_URL")]
+    accounts_url: Option<Url>,
+    /// Its internal API.
+    #[arg(long, env = "ACCOUNTS_API_URL")]
+    accounts_api_url: Option<Url>,
+    /// File holding this app's token for that API.
+    #[arg(long, env = "ACCOUNTS_TOKEN_FILE")]
+    accounts_token_file: Option<PathBuf>,
+    /// Run without accounts: every visitor's plans stay in their browser.
+    #[arg(long)]
+    no_accounts: bool,
 }
 
 #[tokio::main]
@@ -62,15 +75,7 @@ async fn main() -> anyhow::Result<()> {
     // First, so that everything after it — including why the app is giving
     // up, if it does — is a JSON line in Loki.
     let tracing = homelab::init(SERVICE, &args.otel_endpoint)?;
-    let allow = Allowlist::new(&args.allowed_emails, &args.dev_user);
-    // Fatal: an empty list admits everyone, so a pod whose ConfigMap never
-    // arrived should crashloop visibly rather than serve.
-    allow
-        .check()
-        .map_err(|e| anyhow::anyhow!("access config: {e}"))?;
-    if !allow.dev_user().is_empty() {
-        tracing::warn!("--dev-user is set; requests without an Access header are that user");
-    }
+    let who = who(&args)?;
     homelab::profiling::spawn(args.pprof_addr);
     let (store, push) = match &args.data_dir {
         Some(dir) => {
@@ -84,8 +89,8 @@ async fn main() -> anyhow::Result<()> {
             (store.clone(), push::Push::new(store))
         }
     };
-    push.clone().spawn();
-    let served = homelab::serve::run(args.addr, app(store.clone(), push.clone(), allow)).await;
+    push.clone().spawn(who.clone());
+    let served = homelab::serve::run(args.addr, app(store.clone(), push.clone(), who)).await;
     // After the last request has been answered, so nothing it saved is lost
     // to the half-second the background save waits for.
     store.flush();
@@ -95,51 +100,90 @@ async fn main() -> anyhow::Result<()> {
     served
 }
 
-/// Everything but the probe and the metrics is behind `auth::authenticate`,
-/// unknown paths included, so a route added to `pages` or `api` cannot forget
-/// it. Every route goes in before `instrument_layered`, which only wraps the
+/// Incomplete settings are fatal: without accounts nobody could reach the
+/// plans they have saved, and a pod that will not start says so.
+fn who(args: &Args) -> anyhow::Result<Who> {
+    if args.no_accounts {
+        tracing::warn!("--no-accounts: every visitor's plans stay in their browser");
+        return Ok(Who::Nobody);
+    }
+    let (Some(app_url), Some(accounts_url), Some(api_url), Some(token_file)) = (
+        args.public_url.clone(),
+        args.accounts_url.clone(),
+        args.accounts_api_url.clone(),
+        &args.accounts_token_file,
+    ) else {
+        anyhow::bail!(
+            "set PUBLIC_URL, ACCOUNTS_URL, ACCOUNTS_API_URL and ACCOUNTS_TOKEN_FILE, \
+             or pass --no-accounts"
+        );
+    };
+    let token = std::fs::read_to_string(token_file)
+        .with_context(|| format!("open {}", token_file.display()))?;
+    let accounts = Accounts::new(Config {
+        app: SERVICE.into(),
+        app_url,
+        accounts_url: accounts_url.clone(),
+        api_url,
+        token: token.trim().into(),
+    })
+    .context("accounts")?;
+    accounts.declare(who::manifest());
+    Ok(Who::Accounts {
+        accounts,
+        site: accounts_url.as_str().into(),
+    })
+}
+
+/// The page is for anyone. Everything that reads or changes what the server
+/// holds is in `private`, behind `who::require`, so a route added there cannot
+/// forget it. Every route goes in before `instrument`, which only wraps the
 /// routes that exist when it runs: one added after it is served, but never
 /// counted or traced.
-fn app(store: plans::Store, push: push::Push, allow: Allowlist) -> Router {
+fn app(store: plans::Store, push: push::Push, who: Who) -> Router {
+    let gate = who::Gate {
+        who: who.clone(),
+        store: store.clone(),
+        push: push.clone(),
+    };
     let notifications = Router::new()
         .route("/api/push/key", get(push::key))
         .route("/api/push", put(push::subscribe).delete(push::unsubscribe))
         .with_state(push.clone());
-    let api = Router::new()
+    let private = Router::new()
         .route("/api/lifters", get(plans::list))
         .route(
-            "/api/lifters/{name}",
+            "/api/lifters/{owner}/{name}",
             get(plans::get_lifter)
                 .put(plans::put_lifter)
                 .delete(plans::delete_lifter),
         )
-        .route("/api/lifters/{name}/{lift}", put(plans::put_plan))
+        .route("/api/lifters/{owner}/{name}/{lift}", put(plans::put_plan))
         .with_state(store.clone())
         .merge(notifications)
         .layer(DefaultBodyLimit::max(plans::MAX_BODY_BYTES))
+        .route_layer(axum::middleware::from_fn_with_state(gate, who::require));
+    let api = private
+        .route("/api/me", get(who::me).with_state(who.clone()))
         .layer(axum::middleware::map_response(no_store))
         .layer(axum::middleware::map_response_with_state(
-            (store.clone(), push),
+            (store, push),
             with_boot,
         ));
-    let pages = Router::new()
+    let mut app = Router::new()
         .route("/", get(index))
         .route("/app.js", get(script))
         .route("/style.css", get(stylesheet))
         .route("/sw.js", get(service_worker))
         .route("/manifest.webmanifest", get(manifest))
-        .route("/icon.svg", get(icon));
-    let private = pages
-        .merge(api)
-        .fallback(|| async { StatusCode::NOT_FOUND })
-        .layer(axum::middleware::from_fn_with_state(
-            Arc::new(allow),
-            auth::authenticate,
-        ));
-    let open = Router::new()
+        .route("/icon.svg", get(icon))
         .route("/healthz", get(healthz))
-        .route("/metrics", get(homelab::metrics::handler));
-    homelab::http::instrument_layered(open, private, &[])
+        .route("/metrics", get(homelab::metrics::handler))
+        .merge(api);
+    if let Who::Accounts { accounts, .. } = &who {
+        app = app.merge(accounts.routes());
+    }
+    homelab::http::instrument(app)
 }
 
 /// What the readiness and liveness probes hit. Keep it cheap and free of
@@ -184,11 +228,11 @@ async fn with_boot(
 
 /// Scripts and styles only from this origin, so nothing inline runs even if
 /// something user-typed ever reached the DOM as markup. The page fetches only
-/// its own API, hence connect-src 'self'.
+/// its own API, hence connect-src 'self'; its one form signs out.
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
                    img-src 'self'; connect-src 'self'; worker-src 'self'; \
                    manifest-src 'self'; base-uri 'none'; \
-                   form-action 'none'; frame-ancestors 'none'";
+                   form-action 'self'; frame-ancestors 'none'";
 
 /// no-cache rather than no-store: the browser keeps a copy but revalidates,
 /// so a deploy is picked up on the next load and nothing stale is pinned.
@@ -198,7 +242,9 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
             (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "no-cache"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::REFERRER_POLICY, "no-referrer"),
+            // Not no-referrer: that also blanks the Origin of the page's own
+            // sign-out form, by which it is told from another site's.
+            (header::REFERRER_POLICY, "same-origin"),
             (header::CONTENT_SECURITY_POLICY, CSP),
         ],
         body,
@@ -251,69 +297,118 @@ async fn stylesheet() -> impl IntoResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
     use axum::body::Body;
     use axum::extract::Request;
+    use axum::http::StatusCode;
+    use homelab::account::{Access, Caller, Person};
     use http_body_util::BodyExt as _;
     use tower::ServiceExt as _;
 
+    /// Sam, who has a coach and a viewer; somebody else; and the owner of the
+    /// accounts service. A request is from whoever its x-test-user names.
+    pub fn people() -> Who {
+        let person = |id: &str| Person {
+            id: id.into(),
+            name: id.to_uppercase(),
+        };
+        let caller = |id: &str, role: Option<&str>| Caller {
+            account: person(id),
+            owner: id == "owner",
+            settings: Default::default(),
+            access: role
+                .map(|role| Access {
+                    account: person("sam"),
+                    role: role.into(),
+                    can: who::manifest().roles[role].can.clone(),
+                })
+                .into_iter()
+                .collect(),
+            expires_at: i64::MAX,
+        };
+        Who::Test(Arc::new(vec![
+            caller("sam", None),
+            caller("coach", Some("coach")),
+            caller("viewer", Some("viewer")),
+            caller("stranger", None),
+            caller("owner", None),
+        ]))
+    }
+
     fn test_app(store: plans::Store) -> Router {
-        // The dev user stands in for the header, so the tests of everything
-        // else need not send one; the refusals have a test of their own.
-        app(
-            store.clone(),
-            push::Push::new(store),
-            Allowlist::new("", "dev@x.com"),
-        )
+        app(store.clone(), push::Push::new(store), people())
+    }
+
+    const SAM: &str = "/api/lifters/sam/Sam";
+    const SQUAT: &str = "/api/lifters/sam/Sam/squat";
+
+    // The whole of who may do what, for every route that touches a lifter.
+    #[tokio::test]
+    async fn plans_are_open_only_to_who_they_were_shared_with() {
+        let app = test_app(plans::Store::default());
+        assert_eq!(call_as("sam", &app, "PUT", SQUAT, Some(PLAN)).await.0, 200);
+        for (user, look, edit, delete) in [
+            ("", 401, 401, 401),
+            ("nobody", 401, 401, 401),
+            ("accounts-is-down", 503, 503, 503),
+            ("stranger", 404, 404, 404),
+            ("owner", 404, 404, 404),
+            ("viewer", 200, 403, 403),
+            ("coach", 200, 200, 403),
+            ("sam", 200, 200, 204),
+        ] {
+            let status = async |method: &str, path: &str, body: Option<&str>| {
+                call_as(user, &app, method, path, body).await.0.as_u16()
+            };
+            assert_eq!(status("GET", SAM, None).await, look, "{user} looks");
+            assert_eq!(status("PUT", SQUAT, Some(PLAN)).await, edit, "{user} saves");
+            assert_eq!(status("PUT", SAM, None).await, edit, "{user} adds");
+            assert_eq!(status("DELETE", SAM, None).await, delete, "{user} deletes");
+        }
+        // The Access header is only what a visitor says now.
+        let req = Request::builder()
+            .uri("/api/lifters")
+            .header(homelab::access::EMAIL_HEADER, "jo@x.com")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
-    async fn only_the_allowlist_gets_in() {
-        let store = plans::Store::default();
-        let app = app(
-            store.clone(),
-            push::Push::new(store),
-            Allowlist::new("me@x.com", ""),
-        );
-        let status = |method: &'static str, path: &'static str, user: Option<&'static str>| {
-            let app = app.clone();
-            async move {
-                let mut req = Request::builder().method(method).uri(path);
-                if let Some(user) = user {
-                    req = req.header(homelab::access::EMAIL_HEADER, user);
-                }
-                let req = req.body(Body::empty()).unwrap();
-                app.oneshot(req).await.unwrap().status()
-            }
-        };
-        for (method, path) in [
-            ("GET", "/"),
-            ("GET", "/app.js"),
-            ("GET", "/api/lifters"),
-            ("PUT", "/api/lifters/Sam"),
-            ("DELETE", "/api/lifters/Sam"),
-            ("GET", "/api/push/key"),
-            ("GET", "/nope"),
-        ] {
-            for user in [None, Some(""), Some("other@x.com")] {
-                assert_eq!(
-                    status(method, path, user).await,
-                    StatusCode::FORBIDDEN,
-                    "{method} {path} as {user:?}"
-                );
-            }
+    async fn everyone_lists_their_own_and_what_is_shared_with_them() {
+        let app = test_app(plans::Store::default());
+        for user in ["sam", "coach", "stranger"] {
+            let path = format!("/api/lifters/{user}/Alex");
+            assert_eq!(call_as(user, &app, "PUT", &path, None).await.0, 200);
         }
-        assert_eq!(status("GET", "/", Some("Me@X.com")).await, StatusCode::OK);
-        assert_eq!(
-            status("PUT", "/api/lifters/Sam", Some("me@x.com")).await,
-            StatusCode::OK
-        );
-        assert_eq!(
-            status("GET", "/nope", Some("me@x.com")).await,
-            StatusCode::NOT_FOUND
-        );
-        // The probes and Alloy have no Access session to present.
-        assert_eq!(status("GET", "/healthz", None).await, StatusCode::OK);
-        assert_eq!(status("GET", "/metrics", None).await, StatusCode::OK);
+        let list = async |user: &str| {
+            let (_, all) = call_as(user, &app, "GET", "/api/lifters", None).await;
+            let all = all.as_array().unwrap().clone();
+            all.iter()
+                .map(|l| format!("{} {} {}", l["owner"], l["name"], l["edit"]).replace('"', ""))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(list("sam").await, ["sam Alex true"]);
+        assert_eq!(list("coach").await, ["coach Alex true", "sam Alex true"]);
+        assert_eq!(list("viewer").await, ["sam Alex false"]);
+        assert_eq!(list("stranger").await, ["stranger Alex true"]);
+    }
+
+    #[tokio::test]
+    async fn signed_out_visitors_get_the_page_and_are_told_so() {
+        for path in ["/", "/app.js", "/style.css", "/sw.js"] {
+            assert_eq!(get(path).await.0, StatusCode::OK, "{path}");
+        }
+        for path in ["/api/lifters", "/api/push/key"] {
+            assert_eq!(get(path).await.0, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        let app = test_app(plans::Store::default());
+        let me = async |user: &str| call_as(user, &app, "GET", "/api/me", None).await;
+        assert_eq!(me("").await.1["account"], serde_json::Value::Null);
+        assert_eq!(me("sam").await.1["account"]["name"], "SAM");
+        assert_eq!(me("accounts-is-down").await.0, 503);
     }
 
     async fn get(path: &str) -> (StatusCode, String) {
@@ -361,7 +456,20 @@ mod tests {
         path: &str,
         body: Option<&str>,
     ) -> (StatusCode, serde_json::Value) {
-        let mut req = Request::builder().method(method).uri(path);
+        call_as("sam", app, method, path, body).await
+    }
+
+    async fn call_as(
+        user: &str,
+        app: &Router,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("x-test-user", user);
         if body.is_some() {
             req = req.header(header::CONTENT_TYPE, "application/json");
         }
@@ -382,11 +490,11 @@ mod tests {
     #[tokio::test]
     async fn a_saved_plan_comes_back_for_any_spelling_of_the_name() {
         let app = test_app(plans::Store::default());
-        let (status, saved) = call(&app, "PUT", "/api/lifters/Sam/squat", Some(PLAN)).await;
+        let (status, saved) = call(&app, "PUT", "/api/lifters/sam/Sam/squat", Some(PLAN)).await;
         assert_eq!(status, StatusCode::OK);
         let rev = saved["rev"].as_u64().unwrap();
 
-        let (status, lifter) = call(&app, "GET", "/api/lifters/%20sam%20", None).await;
+        let (status, lifter) = call(&app, "GET", "/api/lifters/sam/%20sam%20", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(lifter["name"], "Sam");
         assert_eq!(lifter["plans"]["squat"]["rev"], rev);
@@ -396,12 +504,13 @@ mod tests {
         let (_, all) = call(&app, "GET", "/api/lifters", None).await;
         assert_eq!(
             all,
-            serde_json::json!([{"name": "Sam", "lifts": ["squat"]}])
+            serde_json::json!([{"owner": "sam", "owner_name": "SAM", "edit": true,
+                "name": "Sam", "lifts": ["squat"]}])
         );
 
         // Saving again moves the revision on, which is what a second device
         // polls for.
-        let (_, again) = call(&app, "PUT", "/api/lifters/sam/squat", Some(PLAN)).await;
+        let (_, again) = call(&app, "PUT", "/api/lifters/sam/sam/squat", Some(PLAN)).await;
         assert!(again["rev"].as_u64().unwrap() > rev);
     }
 
@@ -409,19 +518,19 @@ mod tests {
     async fn lifters_are_created_and_deleted() {
         let app = test_app(plans::Store::default());
         assert_eq!(
-            call(&app, "GET", "/api/lifters/Alex", None).await.0,
+            call(&app, "GET", "/api/lifters/sam/Alex", None).await.0,
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            call(&app, "PUT", "/api/lifters/Alex", None).await.0,
+            call(&app, "PUT", "/api/lifters/sam/Alex", None).await.0,
             StatusCode::OK
         );
         assert_eq!(
-            call(&app, "GET", "/api/lifters/alex", None).await.0,
+            call(&app, "GET", "/api/lifters/sam/alex", None).await.0,
             StatusCode::OK
         );
         assert_eq!(
-            call(&app, "DELETE", "/api/lifters/ALEX", None).await.0,
+            call(&app, "DELETE", "/api/lifters/sam/ALEX", None).await.0,
             StatusCode::NO_CONTENT
         );
         assert_eq!(
@@ -444,7 +553,7 @@ mod tests {
             v.to_string()
         };
         assert_eq!(
-            put("/api/lifters/Sam/overhead", PLAN.into()).await,
+            put("/api/lifters/sam/Sam/overhead", PLAN.into()).await,
             StatusCode::NOT_FOUND
         );
         for bad in [
@@ -455,7 +564,7 @@ mod tests {
             plan(&|v| v["items"] = serde_json::Value::Array(vec![v["items"][1].clone(); 41])),
         ] {
             assert_eq!(
-                put("/api/lifters/Sam/squat", bad.clone()).await,
+                put("/api/lifters/sam/Sam/squat", bad.clone()).await,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "{bad}"
             );
@@ -469,7 +578,7 @@ mod tests {
             }),
         ] {
             assert_eq!(
-                put("/api/lifters/Sam/squat", bad.clone()).await,
+                put("/api/lifters/sam/Sam/squat", bad.clone()).await,
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "{bad}"
             );
@@ -481,35 +590,44 @@ mod tests {
                 {}
             ])
         });
-        assert_eq!(put("/api/lifters/Sam/squat", ok).await, StatusCode::OK);
+        assert_eq!(put("/api/lifters/sam/Sam/squat", ok).await, StatusCode::OK);
         // Out of the way of the cap on lifters, tested below.
-        call(&app, "DELETE", "/api/lifters/Sam", None).await;
+        call(&app, "DELETE", "/api/lifters/sam/Sam", None).await;
 
         // Not a field the plan has: rejected rather than stored.
         let extra = plan(&|v| v["notes"] = "x".into());
-        assert!(put("/api/lifters/Sam/squat", extra).await.is_client_error());
+        assert!(
+            put("/api/lifters/sam/Sam/squat", extra)
+                .await
+                .is_client_error()
+        );
         let huge = format!(r#"{{"pad":"{}"}}"#, "x".repeat(plans::MAX_BODY_BYTES));
         assert_eq!(
-            put("/api/lifters/Sam/squat", huge).await,
+            put("/api/lifters/sam/Sam/squat", huge).await,
             StatusCode::PAYLOAD_TOO_LARGE
         );
-        let long_name = format!("/api/lifters/{}", "a".repeat(plans::MAX_NAME_CHARS + 1));
+        let long_name = format!("/api/lifters/sam/{}", "a".repeat(plans::MAX_NAME_CHARS + 1));
         assert_eq!(
             call(&app, "PUT", &long_name, None).await.0,
             StatusCode::BAD_REQUEST
         );
 
         for i in 0..plans::MAX_LIFTERS {
-            let path = format!("/api/lifters/l{i}");
+            let path = format!("/api/lifters/sam/l{i}");
             assert_eq!(call(&app, "PUT", &path, None).await.0, StatusCode::OK);
         }
         assert_eq!(
-            call(&app, "PUT", "/api/lifters/one-too-many", None).await.0,
+            call(&app, "PUT", "/api/lifters/sam/one-too-many", None)
+                .await
+                .0,
             StatusCode::INSUFFICIENT_STORAGE
         );
+        // Somebody else's account has room of its own.
+        let theirs = call_as("stranger", &app, "PUT", "/api/lifters/stranger/x", None);
+        assert_eq!(theirs.await.0, StatusCode::OK);
         // An existing lifter can still save.
         assert_eq!(
-            put("/api/lifters/l0/bench", PLAN.into()).await,
+            put("/api/lifters/sam/l0/bench", PLAN.into()).await,
             StatusCode::OK
         );
     }

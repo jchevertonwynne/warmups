@@ -51,6 +51,18 @@ section { margin-top: 1rem; }
   padding: 1rem;
 }
 
+/* ---------------------------------------------------------------- account */
+
+.account { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem .75rem; color: var(--muted); font-size: .9rem; }
+.account > span:first-child { flex: 1 1 8rem; }
+.account-actions { display: flex; align-items: center; gap: .75rem; }
+.account a { color: var(--accent); }
+.offer { border-color: var(--accent); }
+.offer p { margin: 0 0 .75rem; overflow-wrap: anywhere; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+fieldset:disabled input, fieldset:disabled select { opacity: .7; }
+#wake { margin-top: .75rem; }
+
 /* ------------------------------------------------------------ the big card */
 
 .now {
