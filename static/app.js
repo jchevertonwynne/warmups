@@ -1352,6 +1352,8 @@ function renderAccount() {
       : `Signed in as ${me.name}`;
   $("sign-in").hidden = !!me && !expired;
   $("sign-out").hidden = !me;
+  $("your-account").hidden = !me || !accountsUrl;
+  if (accountsUrl) $("your-account").href = accountsUrl;
   $("sharing").hidden = !me || expired || !accountsUrl;
   if ($("sharing").hidden) $("sharing-card").hidden = true;
   renderOffer();
