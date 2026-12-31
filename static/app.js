@@ -375,6 +375,7 @@ function edited() {
   saveTimer = setTimeout(save, SAVE_DELAY_MS);
   setSync("Saving…");
   renderCaffeinePin();
+  renderSays();
   renderSchedule();
   renderPlates();
 }
@@ -576,7 +577,7 @@ async function poll() {
     await save(); // An earlier save failed; try it again.
     return;
   }
-  if (document.querySelector("#plan :focus")) return;
+  if (document.querySelector("#plan :is(input, select):focus")) return;
   try {
     const lifter = await api("GET", lifterPath(at));
     if (!isOpen(at, at.lift)) return;
@@ -597,7 +598,9 @@ async function poll() {
     }
     const saved = lifter.plans[at.lift];
     if (saved && saved.rev > rev && !dirty && !saveTimer && !saving) {
+      const open = plan.items.findIndex((i) => i.id === openItem);
       plan = fromWire(saved.plan);
+      openItem = plan.items[open]?.id ?? null;
       rev = saved.rev;
       updateCopy(at, (e) => (e.plans[at.lift] = saved.plan));
       renderPlan();
@@ -659,8 +662,8 @@ function renderPlan() {
   renderCaffeinePin();
   $("unit").value = plan.unit;
   renderLifters();
-  renderItems();
   renderAttempts();
+  renderItems();
   renderSchedule();
   renderPlates();
 }
@@ -728,6 +731,9 @@ function wireAttempts() {
   });
 }
 
+// Each warm-up is a line saying what it is; the one being changed is open.
+let openItem = null;
+
 function renderItems() {
   const list = $("items");
   const tpl = $("item-template");
@@ -736,7 +742,6 @@ function renderItems() {
     const li = tpl.content.firstElementChild.cloneNode(true);
     li.dataset.id = item.id;
     li.dataset.kind = item.kind;
-    li.querySelector(".kind").value = item.kind;
     li.querySelector(".weight").value = item.weight;
     li.querySelector(".reps").value = item.reps;
     li.querySelector(".text").value = item.text;
@@ -748,6 +753,36 @@ function renderItems() {
     li.querySelector(".down").disabled = index === plan.items.length - 1;
     list.append(li);
   });
+  $("reset").hidden = !plan.items.length;
+  showOpenItem();
+  renderSays();
+}
+
+function showOpenItem() {
+  document.querySelectorAll("#items .item").forEach((li) => {
+    const open = li.dataset.id === String(openItem);
+    li.querySelector(".item-form").hidden = !open;
+    li.querySelector(".item-line").setAttribute("aria-expanded", String(open));
+  });
+}
+
+// What is folded away still says what is in it.
+function renderSays() {
+  document.querySelectorAll("#items .item").forEach((li) => {
+    const item = plan.items.find((i) => String(i.id) === li.dataset.id);
+    li.querySelector(".item-what").textContent = label(item);
+    const gap = num(item.gap);
+    li.querySelector(".item-says").textContent = gap === null ? "" : `${gap} min`;
+  });
+  const caffeine = caffeineMinutes(plan);
+  $("timing-says").textContent =
+    `${num(plan.gap) ?? DEFAULT_GAP} min` + (caffeine === null ? "" : ` · ☕ ${caffeine} min`);
+  const set = plan.attempts.map((a) => num(a.weight));
+  $("attempts-says").textContent = document.querySelector(".attempt-error:not(:empty)")
+    ? "Needs a look"
+    : set.every((w) => w === null)
+      ? "None yet"
+      : `${set.map((w) => (w === null ? "–" : kgs(w))).join(" · ")} ${plan.unit}`;
 }
 
 function renderSchedule() {
@@ -1469,8 +1504,8 @@ function init() {
   });
   $("unit").addEventListener("change", (e) => {
     plan.unit = e.target.value;
-    renderItems();
     renderAttempts();
+    renderItems();
     edited();
   });
 
@@ -1496,25 +1531,39 @@ function init() {
     else return;
     edited();
   });
-  items.addEventListener("change", (e) => {
-    if (!e.target.classList.contains("kind")) return;
+  // Enter goes on to the reps, and then to adding the next one.
+  items.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || !e.target.matches("input")) return;
+    e.preventDefault();
+    if (e.target.classList.contains("weight")) {
+      e.target.closest(".item").querySelector(".reps").focus();
+      return;
+    }
     const [item] = findItem(e.target);
-    if (!item) return;
-    item.kind = e.target.value;
-    renderItems();
-    edited();
+    openItem = null;
+    showOpenItem();
+    $(item.kind === "other" ? "add-other" : "add-weight").focus();
   });
   items.addEventListener("click", (e) => {
     const btn = e.target.closest("button");
     if (!btn) return;
-    const [, index] = findItem(btn);
+    const [item, index] = findItem(btn);
     if (index < 0) return;
-    if (btn.classList.contains("remove")) plan.items.splice(index, 1);
-    else if (btn.classList.contains("up") && index > 0) swap(index, index - 1);
-    else if (btn.classList.contains("down") && index < plan.items.length - 1) swap(index, index + 1);
+    const is = (c) => btn.classList.contains(c);
+    if (is("item-line") || is("close")) {
+      openItem = openItem === item.id ? null : item.id;
+      showOpenItem();
+      return;
+    }
+    if (is("remove")) plan.items.splice(index, 1);
+    else if (is("up") && index > 0) swap(index, index - 1);
+    else if (is("down") && index < plan.items.length - 1) swap(index, index + 1);
     else return;
     renderItems();
     edited();
+    // The list was drawn again: keep hold of the button that was pressed.
+    const again = document.querySelector(`#items [data-id="${item.id}"] .${is("up") ? "up" : "down"}`);
+    if (!is("remove")) again?.focus();
   });
 
   $("add-weight").addEventListener("click", () => addItem({ kind: "weight" }, ".weight"));
@@ -1553,7 +1602,9 @@ function swap(a, b) {
 }
 
 function addItem(item, focus) {
-  plan.items.push(withId(item));
+  const added = withId(item);
+  plan.items.push(added);
+  openItem = added.id;
   renderItems();
   edited();
   $("items").lastElementChild?.querySelector(focus)?.focus();

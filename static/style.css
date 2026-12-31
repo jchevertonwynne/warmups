@@ -132,7 +132,7 @@ input, select, button {
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: .5rem .6rem;
-  min-height: 2.5rem;
+  min-height: 2.75rem;
 }
 input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 button { cursor: pointer; background: #262a32; }
@@ -153,28 +153,44 @@ button.danger { color: var(--danger); }
 
 /* ------------------------------------------------------------------ items */
 
-.items { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .5rem; }
-.item {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .5rem;
-  align-items: center;
-  padding: .5rem;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+.items { list-style: none; margin: 0; padding: 0; }
+.item { border-bottom: 1px solid var(--line); }
+.item-line {
+  display: flex; align-items: center; justify-content: space-between; gap: .75rem;
+  width: 100%; min-height: 3rem; padding: .4rem .25rem;
+  border: 0; background: none; text-align: left;
 }
-.item-main { display: flex; gap: .4rem; align-items: center; flex: 1 1 16rem; min-width: 0; }
-.item-side { display: flex; gap: .3rem; align-items: center; margin-left: auto; }
-.weight-fields { display: flex; gap: .35rem; align-items: center; flex: 1; min-width: 0; }
-.weight { width: 5.5rem; }
-.reps { width: 4rem; }
-.text { flex: 1; min-width: 0; }
+/* Someone who may only look still has to be able to read it. */
+.item-line:disabled { opacity: 1; }
+.item-what { font-weight: 600; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.item-says { flex: none; margin-left: auto; color: var(--muted); font-size: .9rem; }
+.item-line::after, .fold > summary::after { content: "▾"; color: var(--muted); font-size: 1.1rem; transition: transform .15s; }
+.item-line:disabled::after { content: none; }
+.item-line[aria-expanded="true"]::after, .fold[open] > summary::after { transform: rotate(180deg); }
+.item-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .6rem; padding: .25rem .25rem .9rem; }
+.weight-fields { display: flex; gap: .4rem; align-items: center; }
+.weight-fields input { flex: 1; min-width: 0; font-size: 1.2rem; }
 .unit-label, .times { color: var(--muted); }
 .item[data-kind="weight"] .text { display: none; }
 .item[data-kind="other"] .weight-fields { display: none; }
-.gap-override { display: flex; align-items: center; gap: .25rem; color: var(--muted); font-size: .85rem; }
-.item-gap { width: 4rem; }
-.item-side button { min-width: 2.5rem; padding: .4rem; }
+.gap-override { display: flex; align-items: center; justify-content: space-between; gap: .5rem; color: var(--muted); font-size: .9rem; }
+.item-gap { width: 5rem; }
+.item-buttons { display: flex; gap: .4rem; }
+.item-buttons button { min-width: 2.75rem; }
+.item-buttons .close { margin-left: auto; }
+
+.fold > summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: .75rem; min-height: 1.75rem; }
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::after { margin-left: auto; }
+.fold > summary h2 { margin: 0; }
+.fold[open] > summary { margin-bottom: .75rem; }
+.fold-says { margin-left: auto; color: var(--muted); font-size: .9rem; text-align: right; font-variant-numeric: tabular-nums; }
+.fold > summary:has(.fold-says)::after { margin-left: 0; }
+.fold.inner { margin-top: .9rem; padding-top: .5rem; border-top: 1px solid var(--line); }
+.fold.inner > summary { min-height: 2.5rem; }
+details.card { margin-top: 1rem; }
+/* Nothing to press for someone who may only look. */
+fieldset:disabled :is(.shift, .add, .options) { display: none; }
 
 .add { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
 .add button { flex: 1 1 auto; }
@@ -220,12 +236,6 @@ footer { color: var(--muted); font-size: .8rem; text-align: center; padding: 1.5
 
 /* --------------------------------------------------------- plate calculator */
 
-.plates > summary { cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between; }
-.plates > summary::-webkit-details-marker { display: none; }
-.plates > summary::after { content: "▾"; color: var(--muted); font-size: 1.1rem; transition: transform .15s; }
-.plates[open] > summary::after { transform: rotate(180deg); }
-.plates > summary h2 { margin: 0; }
-.plates[open] > summary { margin-bottom: .75rem; }
 .plate-options { align-items: center; }
 .bar-fixed { color: var(--muted); }
 .check { display: flex; align-items: center; gap: .4rem; cursor: pointer; }

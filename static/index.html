@@ -87,7 +87,7 @@
       <button type="button" id="wake" aria-pressed="false">Keep screen on</button>
     </section>
 
-    <details class="card plates" id="plates">
+    <details class="card fold" id="plates">
       <summary><h2>Plates per side</h2></summary>
       <div class="row plate-options">
         <label class="field inline" id="bar-field">
@@ -116,28 +116,12 @@
     <fieldset id="edit">
     <section class="card">
       <h2>Platform</h2>
-      <div class="row">
-        <label class="field">
-          <span>On the platform at</span>
-          <input type="time" id="eta" required>
-        </label>
-        <label class="field">
-          <span>Minutes between warm-ups</span>
-          <input type="number" id="gap" min="0.5" step="0.5" inputmode="decimal">
-        </label>
-      </div>
-      <div class="row caffeine-row">
-        <label class="field">
-          <span>Caffeine, minutes before</span>
-          <input type="number" id="caffeine" min="0" max="240" step="5" inputmode="numeric" placeholder="None">
-        </label>
-        <label class="field">
-          <span>Before</span>
-          <select id="caffeine-pin"></select>
-        </label>
-      </div>
+      <label class="field">
+        <span>On the platform at</span>
+        <input type="time" id="eta" required>
+      </label>
       <div class="shift">
-        <span>Flight running late or early? Shift the ETA:</span>
+        <span>Running late or early?</span>
         <div class="shift-buttons">
           <button type="button" data-shift="-5">−5</button>
           <button type="button" data-shift="-1">−1</button>
@@ -145,21 +129,31 @@
           <button type="button" data-shift="5">+5</button>
         </div>
       </div>
-    </section>
-
-    <section class="card">
-      <h2>Attempts</h2>
-      <p class="hint">An exact weight, or a range with the weight you'll take by default.</p>
-      <ul class="attempts" id="attempts"></ul>
+      <details class="fold inner">
+        <summary><span class="fold-name">Gap and caffeine</span><span class="fold-says" id="timing-says"></span></summary>
+        <label class="field">
+          <span>Minutes between warm-ups</span>
+          <input type="number" id="gap" min="0.5" step="0.5" inputmode="decimal">
+        </label>
+        <div class="row caffeine-row">
+          <label class="field">
+            <span>Caffeine, minutes before</span>
+            <input type="number" id="caffeine" min="0" max="240" step="5" inputmode="numeric" placeholder="None">
+          </label>
+          <label class="field">
+            <span>Before</span>
+            <select id="caffeine-pin"></select>
+          </label>
+        </div>
+      </details>
     </section>
 
     <section class="card">
       <h2>Warm-ups</h2>
-      <p class="hint">In order. Each one's gap is the time from starting it to starting the next thing; leave it blank to use the default.</p>
       <ul class="items" id="items"></ul>
       <div class="add">
         <button type="button" id="add-weight">+ Weight</button>
-        <button type="button" id="add-other">+ Other (bands, mobility…)</button>
+        <button type="button" id="add-other">+ Bands, mobility…</button>
       </div>
       <div class="row options">
         <label class="field inline">
@@ -172,6 +166,12 @@
         <button type="button" id="reset" class="danger">Clear warm-ups</button>
       </div>
     </section>
+
+    <details class="card fold">
+      <summary><h2>Attempts</h2><span class="fold-says" id="attempts-says"></span></summary>
+      <p class="hint">An exact weight, or a range with the weight you'll take by default.</p>
+      <ul class="attempts" id="attempts"></ul>
+    </details>
     </fieldset>
     </div>
   </main>
@@ -214,27 +214,28 @@
 
   <template id="item-template">
     <li class="item">
-      <div class="item-main">
-        <select class="kind" aria-label="Type">
-          <option value="weight">Weight</option>
-          <option value="other">Other</option>
-        </select>
-        <span class="weight-fields">
-          <input class="weight" type="number" min="0" step="2.5" inputmode="decimal" placeholder="Weight" aria-label="Weight">
+      <button type="button" class="item-line" aria-expanded="false">
+        <span class="item-what"></span>
+        <span class="item-says"></span>
+      </button>
+      <div class="item-form" hidden>
+        <div class="weight-fields">
+          <input class="weight" type="number" min="0" step="2.5" inputmode="decimal" enterkeyhint="next" placeholder="Weight" aria-label="Weight">
           <span class="unit-label">kg</span>
           <span class="times">×</span>
-          <input class="reps" type="number" min="1" step="1" inputmode="numeric" placeholder="Reps" aria-label="Reps">
-        </span>
-        <input class="text" type="text" placeholder="e.g. Bands, hip openers" aria-label="Description">
-      </div>
-      <div class="item-side">
+          <input class="reps" type="number" min="1" step="1" inputmode="numeric" enterkeyhint="done" placeholder="Reps" aria-label="Reps">
+        </div>
+        <input class="text" type="text" enterkeyhint="done" placeholder="e.g. Bands, hip openers" aria-label="Description">
         <label class="gap-override">
-          <input class="item-gap" type="number" min="0.5" step="0.5" inputmode="decimal" aria-label="Minutes until the next thing">
-          <span>min</span>
+          <span>Minutes until the next thing</span>
+          <input class="item-gap" type="number" min="0.5" step="0.5" inputmode="decimal" enterkeyhint="done">
         </label>
-        <button type="button" class="up" aria-label="Move up">↑</button>
-        <button type="button" class="down" aria-label="Move down">↓</button>
-        <button type="button" class="remove" aria-label="Remove">✕</button>
+        <div class="item-buttons">
+          <button type="button" class="up" aria-label="Move up">↑</button>
+          <button type="button" class="down" aria-label="Move down">↓</button>
+          <button type="button" class="remove danger">Remove</button>
+          <button type="button" class="close">Done</button>
+        </div>
       </div>
     </li>
   </template>

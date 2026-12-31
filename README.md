@@ -8,7 +8,10 @@ else (bands, mobility, belt on…). The page works the schedule backwards from t
 platform, tells you when to start, and counts down to each next thing.
 
 - **Starts empty.** A new plan has no warm-ups to delete first; add your own
-  with **+ Weight** / **+ Other**. The default gap is 10 minutes.
+  with **+ Weight** / **+ Bands, mobility…**. The default gap is 10 minutes.
+- **A line each.** A warm-up is a line saying what it is; tap it to change, move
+  or remove it. The gap, caffeine and attempts fold away too, and say what is
+  set. The platform time and its shift buttons are always in reach.
 - **Attempts.** Opener, second and third for each lift: an exact weight, or a
   range with the weight you'll take by default. The opener shows on the
   platform row and in the platform notification.
