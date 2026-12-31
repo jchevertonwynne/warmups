@@ -422,6 +422,22 @@ impl Store {
         any
     }
 
+    /// Deletes every lifter of these accounts, which have been deleted.
+    /// Whether there were any.
+    pub fn forget(&self, accounts: &[String]) -> bool {
+        let mut inner = self.lock();
+        let before = inner.lifters.len();
+        inner
+            .lifters
+            .retain(|key, _| !key.owner.as_ref().is_some_and(|o| accounts.contains(o)));
+        let any = inner.lifters.len() < before;
+        drop(inner);
+        if any {
+            self.changed();
+        }
+        any
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         // A panic while holding the lock leaves the map as it was between two
         // statements of a small, infallible update; carrying on is better than
@@ -731,6 +747,33 @@ mod tests {
         let store = Store::open(&path).unwrap();
         assert_eq!(store.lock().lifters.len(), 2);
         assert!(store.plan(&key("sam"), Lift::Bench).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_deleted_account_takes_its_lifters_with_it() {
+        let dir = crate::disk::temp_dir("plans-forget");
+        let path = dir.join("plans.json");
+        let store = Store::open(&path).unwrap();
+        for owner in [None, Some("me"), Some("other")] {
+            let owner = owner.map(String::from);
+            let name = "sam".to_string();
+            let lifter = Lifter {
+                name: "Sam".into(),
+                ..Default::default()
+            };
+            store.lock().lifters.insert(Key { owner, name }, lifter);
+        }
+        assert!(store.forget(&["me".into(), "never here".into()]));
+        assert!(!store.forget(&["me".into()]), "nothing left to do");
+        store.flush();
+        let again = Store::open(&path).unwrap();
+        let owners: Vec<_> = again
+            .lock()
+            .lifters
+            .keys()
+            .map(|k| k.owner.clone())
+            .collect();
+        assert_eq!(owners, [None, Some("other".into())]);
     }
 
     #[test]

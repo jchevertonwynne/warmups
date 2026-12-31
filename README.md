@@ -101,6 +101,9 @@ within a minute, their notifications included. If accounts is down, signed-in
 pages carry on from the phone's own copy and save when it is back, and a
 lifter's own notifications still arrive.
 
+When someone deletes their account, their lifters and the phones subscribed to
+them go within a few minutes.
+
 The app does not read the Cloudflare Access header, which on a public hostname
 is whatever the visitor sent.
 

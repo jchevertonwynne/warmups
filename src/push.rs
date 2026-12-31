@@ -576,6 +576,20 @@ impl Push {
         self.changed();
     }
 
+    /// Drops the phones of these accounts, which have been deleted, and those
+    /// following their lifters.
+    pub fn forget(&self, accounts: &[String]) {
+        let gone = |id: &Option<String>| id.as_ref().is_some_and(|id| accounts.contains(id));
+        let mut subs = self.subs();
+        let before = subs.len();
+        subs.retain(|_, sub| !gone(&sub.account) && !gone(&sub.lifter.owner));
+        let any = subs.len() < before;
+        drop(subs);
+        if any {
+            self.changed();
+        }
+    }
+
     fn payload(sub: &Subscription, endpoint: &str, title: &str, body: &str) -> Outgoing {
         let msg = serde_json::json!({
             "title": title,
@@ -1148,6 +1162,22 @@ mod tests {
         let (own, coach) = (msg("sam"), msg("coach"));
         assert!(push.allowed(&Who::Nobody, &own).await);
         assert!(!push.allowed(&Who::Nobody, &coach).await);
+    }
+
+    #[tokio::test]
+    async fn deleted_accounts_take_their_phones_with_them() {
+        let push = Push::new(Store::default());
+        for account in ["sam", "coach"] {
+            // Both follow Sam's squat.
+            subscribe_sam(&push, account, &format!("https://x/{account}"), 0);
+        }
+        push.forget(&["somebody else".into()]);
+        assert_eq!(push.subs().len(), 2);
+        push.forget(&["coach".into()]);
+        assert_eq!(push.subs().keys().collect::<Vec<_>>(), ["https://x/sam"]);
+        subscribe_sam(&push, "coach", "https://x/coach", 0);
+        push.forget(&["sam".into()]);
+        assert!(push.subs().is_empty(), "nobody follows a deleted lifter");
     }
 
     #[tokio::test]

@@ -90,6 +90,16 @@ async fn main() -> anyhow::Result<()> {
         }
     };
     push.clone().spawn(who.clone());
+    if let Who::Accounts { accounts, .. } = &who {
+        let (store, push) = (store.clone(), push.clone());
+        accounts.on_deleted(move |ids| {
+            if store.forget(&ids) {
+                tracing::info!("deleted the plans of a deleted account");
+            }
+            push.forget(&ids);
+            async { Ok(()) }
+        });
+    }
     let served = homelab::serve::run(args.addr, app(store.clone(), push.clone(), who)).await;
     // After the last request has been answered, so nothing it saved is lost
     // to the half-second the background save waits for.
