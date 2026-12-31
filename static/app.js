@@ -1318,7 +1318,7 @@ function renderAccount() {
   $("sign-in").hidden = !!me && !expired;
   $("sign-out").hidden = !me;
   $("sharing").hidden = !me || expired || !accountsUrl;
-  if (accountsUrl) $("sharing").href = accountsUrl;
+  if ($("sharing").hidden) $("sharing-card").hidden = true;
   renderOffer();
 }
 
@@ -1388,6 +1388,15 @@ function wireAccount() {
     location.href = `/auth/login?next=${enc(location.pathname + location.search)}`;
   });
   $("sign-out").addEventListener("submit", signOut);
+  $("sharing").addEventListener("click", () => {
+    const card = $("sharing-card");
+    card.hidden = !card.hidden;
+    $("sharing").setAttribute("aria-expanded", String(!card.hidden));
+  });
+  // From the account-sharing element: whose lifters there are has changed.
+  document.addEventListener("sharingchange", (e) => {
+    if (e.detail !== "ask") refreshLifters();
+  });
   $("offer-add").addEventListener("click", acceptOffer);
   $("offer-no").addEventListener("click", declineOffer);
 }

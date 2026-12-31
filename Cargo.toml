@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 # Logging, traces, metrics, profiling and serving, in the shape the homelab
 # dashboards and alerts read.
-homelab = { git = "https://github.com/jchevertonwynne/homelab-rs", rev = "d3fccd2d50068ea7dc641907ac48d2afe75735ea", features = ["account"] }
+homelab = { git = "https://github.com/jchevertonwynne/homelab-rs", rev = "7f8edfde9f021d3a74229e430c172c0dae448979", features = ["account"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tracing = "0.1"

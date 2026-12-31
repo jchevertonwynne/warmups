@@ -10,6 +10,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <script src="/app.js" defer></script>
+  <script src="/auth/sharing.js" defer></script>
 </head>
 <body>
   <header>
@@ -22,9 +23,16 @@
       <span id="account-text"></span>
       <span class="account-actions">
         <button type="button" id="sign-in" hidden>Sign in</button>
-        <a id="sharing" hidden>Sharing</a>
+        <button type="button" id="sharing" aria-expanded="false" aria-controls="sharing-card" hidden>Sharing</button>
         <form id="sign-out" method="post" action="/auth/logout" hidden><button>Sign out</button></form>
       </span>
+    </section>
+
+    <!-- Somebody asking to share; empty otherwise. -->
+    <account-sharing requests class="card"></account-sharing>
+    <section class="card" id="sharing-card" hidden>
+      <h2>Sharing</h2>
+      <account-sharing></account-sharing>
     </section>
 
     <section class="card who">

@@ -57,6 +57,18 @@ section { margin-top: 1rem; }
 .account > span:first-child { flex: 1 1 8rem; }
 .account-actions { display: flex; align-items: center; gap: .75rem; }
 .account a { color: var(--accent); }
+/* <account-sharing>, from homelab-rs. */
+account-sharing { display: block; }
+account-sharing:empty { display: none; }
+account-sharing[requests] { margin-top: 1rem; border-color: var(--accent); }
+.sharing-list { list-style: none; margin: 0; padding: 0; }
+.sharing-list li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .25rem .75rem; padding: .5rem 0; overflow-wrap: anywhere; }
+.sharing-list li > span:first-child { flex: 1 1 12rem; }
+.sharing-buttons { display: flex; gap: .5rem; }
+.sharing-ask { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }
+.sharing-ask select { flex: 1 1 10rem; min-width: 0; }
+.sharing-connect a { color: var(--accent); }
+.sharing-problem { color: var(--danger); }
 .offer { border-color: var(--accent); }
 .offer p { margin: 0 0 .75rem; overflow-wrap: anywhere; }
 fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }

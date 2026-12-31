@@ -327,6 +327,7 @@ mod tests {
             account: person(id),
             owner: id == "owner",
             settings: Default::default(),
+            people: vec![],
             access: role
                 .map(|role| Access {
                     account: person("sam"),

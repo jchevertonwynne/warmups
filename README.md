@@ -88,7 +88,7 @@ request bodies, and plans are typed and validated rather than stored as given.
 The page is public. Sign-in is through
 [accounts](https://github.com/jchevertonwynne/accounts), and every route that
 touches a saved plan is behind it (`src/who.rs`). A lifter's account can do
-anything with them, and can share all of its lifters, from the accounts site,
+anything with them, and can share all of its lifters, from Sharing on the page,
 as one of two roles this app declares:
 
 | | look | edit plans, add lifters | delete lifters |
