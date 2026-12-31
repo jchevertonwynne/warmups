@@ -797,7 +797,7 @@ dependencies = [
 [[package]]
 name = "homelab"
 version = "0.7.0"
-source = "git+https://github.com/jchevertonwynne/homelab-rs?rev=e0ca74a1b97c489bed817f34481694f6c6bc82f2#e0ca74a1b97c489bed817f34481694f6c6bc82f2"
+source = "git+https://github.com/jchevertonwynne/homelab-rs?rev=f7de4e82404893d26d5e757aaf4ed712ec9a07a4#f7de4e82404893d26d5e757aaf4ed712ec9a07a4"
 dependencies = [
  "anyhow",
  "axum",
