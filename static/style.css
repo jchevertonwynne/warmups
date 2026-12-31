@@ -66,7 +66,7 @@ account-sharing[requests] { margin-top: 1rem; border-color: var(--accent); }
 .sharing-list li > span:first-child { flex: 1 1 12rem; }
 .sharing-buttons { display: flex; gap: .5rem; }
 .sharing-ask { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }
-.sharing-ask select { flex: 1 1 10rem; min-width: 0; }
+.sharing-ask select { flex: 1 1 20rem; min-width: 0; }
 .sharing-connect a { color: var(--accent); }
 .sharing-problem { color: var(--danger); }
 .offer { border-color: var(--accent); }
