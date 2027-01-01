@@ -17,8 +17,8 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, header};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, HeaderValue, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
 use clap::Parser;
@@ -181,7 +181,7 @@ fn app(store: plans::Store, push: push::Push, who: Who) -> Router {
             with_boot,
         ));
     let mut app = Router::new()
-        .route("/", get(index))
+        .route("/", get(index).with_state(who.clone()))
         .route("/app.js", get(script))
         .route("/style.css", get(stylesheet))
         .route("/sw.js", get(service_worker))
@@ -261,11 +261,16 @@ fn asset(content_type: &'static str, body: &'static str) -> impl IntoResponse {
     )
 }
 
-async fn index() -> impl IntoResponse {
+async fn index(State(who): State<who::Who>, uri: Uri, headers: HeaderMap) -> Response {
+    let here = uri.path_and_query().map_or("/", |p| p.as_str());
+    if let Some(res) = who.sign_in_quietly(&headers, here).await {
+        return res;
+    }
     asset(
         "text/html; charset=utf-8",
         include_str!("../static/index.html"),
     )
+    .into_response()
 }
 
 async fn script() -> impl IntoResponse {

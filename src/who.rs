@@ -78,6 +78,21 @@ impl Who {
         }
     }
 
+    /// For a visitor who is signed in to accounts but not here: signs them in
+    /// here too, and brings them back to `next`. The page is for anyone, so
+    /// when accounts cannot be asked they just get it.
+    pub async fn sign_in_quietly(&self, headers: &HeaderMap, next: &str) -> Option<Response> {
+        let Who::Accounts { accounts, .. } = self else {
+            return None;
+        };
+        // First, since it is what asks nobody anything.
+        let res = accounts.sign_in_quietly(headers, next)?;
+        match accounts.caller(headers).await {
+            Ok(None) => Some(res),
+            _ => None,
+        }
+    }
+
     /// Whether `account` may still see `owner`'s plans, for the reminders,
     /// which go out with nobody asking.
     pub async fn may_read(&self, account: &str, owner: &str) -> anyhow::Result<bool> {
